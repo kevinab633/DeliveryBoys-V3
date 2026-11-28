@@ -49,7 +49,9 @@ test('sign-in always exposes the existing rider signup flow and route alias', as
   const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(app, /path="\/rider\/signup" element=\{<Navigate to="\/auth\/signup\?role=rider" replace \/>\}/);
   const auth = await readFile(new URL('../src/pages/Auth.tsx', import.meta.url), 'utf8');
-  assert.equal(auth.split('No account for this email. Sign up first.').length - 1, 3);
+  const google = await readFile(new URL('../src/lib/googleSignIn.ts', import.meta.url), 'utf8');
+  assert.match(google, /No account for this email\. Sign up first\./);
+  assert.ok((auth.match(/setError\(NO_ACCOUNT_MESSAGE\)/g) || []).length >= 3);
 });
 
 test('arbitrary role query parameters cannot select manager sign-in', () => {
@@ -65,6 +67,7 @@ test('pending, rejected, and suspended riders see review state instead of availa
     assert.match(html, new RegExp(heading));
     assert.match(html, /once a manager approves your account/);
     assert.match(html, /Refresh status/);
+    assert.match(html, /href="\/rider\/verification"/);
     assert.match(html, /My Orders \(0\)/);
     assert.match(html, /Awaiting approval/);
     assert.doesNotMatch(html, />Go Online</);
@@ -86,5 +89,6 @@ test('approved riders retain their dashboard and availability control', () => {
   const html = renderPage('rider', '/rider/dashboard');
   assert.match(html, /Rider Dashboard/);
   assert.match(html, /Go Online/);
+  assert.match(html, /href="\/rider\/verification"[^>]*>Update verification/);
   assert.match(html, /Available \(0\)/);
 });

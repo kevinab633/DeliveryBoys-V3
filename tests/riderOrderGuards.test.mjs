@@ -8,9 +8,14 @@ globalThis.window = { localStorage: globalThis.localStorage };
 globalThis.fetch = async () => ({ ok: true }); // Prevent all network access in this test.
 const calls = [];
 let authState = { user: null, allUsers: [] };
+let authUser = null;
+let rpcResponse = { data: null, error: null };
 globalThis.__orderGuardTest = {
   auth: { getState: () => authState },
-  supabase: { rpc: async (...args) => { calls.push(['rpc', ...args]); return { data: null, error: null }; } },
+  supabase: {
+    auth: { getUser: async () => { calls.push(['getUser']); return { data: { user: authUser }, error: null }; } },
+    rpc: async (...args) => { calls.push(['rpc', ...args]); return rpcResponse; },
+  },
   sync: { broadcastOrderAccepted: (...args) => calls.push(['broadcast', ...args]) },
   notifications: { getState: () => ({ addNotification: () => {} }) },
 };
@@ -30,34 +35,72 @@ const bundle = await build({
   } }],
 });
 const { useOrderStore } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
-const rider = (status, overrides = {}) => ({ id: 'rider', role: 'rider', name: 'Real Rider', status, availability: 'online', location: { lat: 5.6, lng: -0.2 }, ...overrides });
+const rider = (status, overrides = {}) => ({ id: 'rider', role: 'rider', name: 'Real Rider', email: 'rider@example.test', status, availability: 'online', location: { lat: 5.6, lng: -0.2 }, ...overrides });
 const order = () => ({ id: 'order', displayCode: 'DB-1', customerId: 'customer', status: 'pending', pickup: { lat: 5.6, lng: -0.2, address: 'A' }, dropoff: { lat: 5.7, lng: -0.2, address: 'B' } });
 
 beforeEach(() => {
   calls.length = 0;
   authState = { user: null, allUsers: [] };
+  authUser = { email: 'rider@example.test', email_confirmed_at: '2026-01-01' };
+  rpcResponse = { data: { ...order(), rider_id: 'rider', riderName: 'Real Rider', status: 'accepted' }, error: null };
   useOrderStore.setState({ orders: [order()] });
 });
 
-test('pending, rejected, suspended, non-riders and mismatched rider IDs cannot accept locally or via secure RPC', async () => {
+test('pending, rejected, suspended, non-riders and mismatched rider IDs cannot accept through either entry point', async () => {
   for (const status of ['pending', 'rejected', 'suspended', undefined]) {
     authState = { user: rider(status), allUsers: [rider(status)] };
-    assert.equal(useOrderStore.getState().acceptOrder('order', 'rider', 'Imposter'), false);
+    assert.equal(await useOrderStore.getState().acceptOrder('order', 'rider', 'Imposter'), false);
     await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /approval/);
   }
   authState = { user: { id: 'rider', role: 'customer' }, allUsers: [] };
-  assert.equal(useOrderStore.getState().acceptOrder('order', 'rider', 'Name'), false);
+  assert.equal(await useOrderStore.getState().acceptOrder('order', 'rider', 'Name'), false);
   authState = { user: rider('approved'), allUsers: [rider('approved')] };
-  assert.equal(useOrderStore.getState().acceptOrder('order', 'someone-else', 'Name'), false);
+  assert.equal(await useOrderStore.getState().acceptOrder('order', 'someone-else', 'Name'), false);
   assert.equal(useOrderStore.getState().orders[0].status, 'pending');
   assert.deepEqual(calls, []);
 });
 
-test('an approved rider can still accept and only approved online riders are dispatched', () => {
+test('an approved online verified rider accepts through the RPC and only approved online riders are dispatched', async () => {
   const approved = rider('approved');
   authState = { user: approved, allUsers: [approved, rider('pending', { id: 'pending' }), rider('suspended', { id: 'suspended' })] };
   assert.deepEqual(useOrderStore.getState().getRankedRidersForOrder(order()).map(r => r.id), ['rider']);
-  assert.equal(useOrderStore.getState().acceptOrder('order', 'rider', 'Real Rider'), true);
+  assert.equal(await useOrderStore.getState().acceptOrder('order', 'rider', 'Spoofed Name'), true);
   assert.equal(useOrderStore.getState().orders[0].status, 'accepted');
-  assert.equal(calls[0][0], 'broadcast');
+  assert.deepEqual(calls.slice(0, 3), [
+    ['getUser'], ['rpc', 'accept_delivery_order', { p_order_id: 'order' }],
+    ['broadcast', 'order', 'rider', 'Real Rider', undefined, undefined],
+  ]);
+});
+
+test('the UI and notifications wait for a successful server response; failures never assign locally', async () => {
+  authState = { user: rider('approved'), allUsers: [rider('approved')] };
+  let resolve;
+  rpcResponse = new Promise(r => { resolve = r; });
+  const accepting = useOrderStore.getState().acceptOrderSecure('order');
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(useOrderStore.getState().orders[0].status, 'pending');
+  assert.ok(!calls.some(c => c[0] === 'broadcast'));
+  resolve({ data: null, error: { message: 'Order is no longer available' } });
+  await assert.rejects(accepting, /no longer available/);
+  assert.equal(useOrderStore.getState().orders[0].status, 'pending');
+  assert.ok(!calls.some(c => c[0] === 'broadcast'));
+});
+
+test('a broadcast failure after server acceptance does not pretend the assignment failed', async () => {
+  authState = { user: rider('approved'), allUsers: [rider('approved')] };
+  const broadcast = globalThis.__orderGuardTest.sync.broadcastOrderAccepted;
+  globalThis.__orderGuardTest.sync.broadcastOrderAccepted = () => { throw 'Broadcast offline'; };
+  try {
+    assert.equal(await useOrderStore.getState().acceptOrderSecure('order'), true);
+    assert.equal(useOrderStore.getState().orders[0].status, 'accepted');
+  } finally { globalThis.__orderGuardTest.sync.broadcastOrderAccepted = broadcast; }
+});
+
+test('offline or mismatched Auth sessions cannot send an acceptance RPC', async () => {
+  authState = { user: rider('approved', { availability: 'offline' }), allUsers: [] };
+  await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /Go online/);
+  authState = { user: rider('approved'), allUsers: [] };
+  authUser = { email: 'someone-else@example.test', email_confirmed_at: '2026-01-01' };
+  await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /Sign in with Google/);
+  assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'broadcast'));
 });

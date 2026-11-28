@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { User, RiderProfile, UserRole, RiderStatus, VehicleType } from '../lib/types';
+import { User, RiderProfile, UserRole, VehicleType } from '../lib/types';
 import { generateId, generateOTP, nameFromEmail } from '../lib/utils';
 import { usersApi } from '../lib/usersApi';
 import { isApprovedRider } from '../lib/riderAccess';
+import type { VerificationFiles } from '../lib/riderVerification';
 import supabase from '../lib/supabase';
 import { useThemeStore } from './themeStore';
 
@@ -24,17 +25,21 @@ interface AuthStore {
   // ── Direct auth (OTP removed for now — will be re-added later) ──────
   // These sign the user in immediately with no verification step.
   /** Returns false when no account matches; nothing is created then. */
-  loginDirect: (emailOrPhone: string, role: UserRole) => Promise<boolean>;
+  loginDirect: (emailOrPhone: string, role: UserRole, expectedProfileId?: string) => Promise<boolean>;
   signupDirect: (data: { name: string; email?: string; phone?: string; role: UserRole }) => Promise<void>;
   signupRiderDirect: (data: { name: string; email?: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
+  signupGoogleCustomer: (data: { name: string; phone?: string }) => Promise<void>;
+  signupGoogleRider: (data: { name: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
+  /** Clear an app session without ending the OAuth session being checked. */
+  clearAppSession: () => void;
   logout: () => void;
   updateProfile: (data: Partial<User>) => void;
-  updateRiderVerification: (data: { nationalIdUrl?: string; photoUrl?: string; selfieUrl?: string }) => Promise<void>;
+  updateRiderVerification: (files: VerificationFiles) => Promise<void>;
   addContact: (type: 'email' | 'phone', value: string) => void;
   // Manager actions
-  approveRider: (riderId: string) => void;
-  rejectRider: (riderId: string) => void;
-  suspendRider: (riderId: string) => void;
+  approveRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
+  rejectRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
+  suspendRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
   getRiders: () => RiderProfile[];
   getCustomers: () => User[];
   updateRiderLocation: (lat: number, lng: number) => void;
@@ -72,6 +77,22 @@ const DEMO_RIDERS: RiderProfile[] = [
 // Prevent an older async sign-in/refresh from reviving a replaced session.
 let authGeneration = 0;
 
+async function saveRiderReview(riderId: string, decision: 'approved' | 'rejected' | 'suspended', snapshot?: { photoUrl?: string }) {
+  const state = useAuthStore.getState();
+  const manager = state.user;
+  const generation = authGeneration;
+  if (!manager || manager.role !== 'manager') throw new Error('Manager sign-in is required.');
+  const reviewed = state.allUsers.find((user): user is RiderProfile => user.id === riderId && user.role === 'rider');
+  if (!reviewed) throw new Error('Refresh the rider before saving a review.');
+  // Use the revision captured by the rendered view, not a newer store value
+  // that may have arrived between the click and this call.
+  const saved = await usersApi.reviewRider(riderId, decision, snapshot ? snapshot.photoUrl : reviewed.photoUrl);
+  if (authGeneration !== generation || useAuthStore.getState().user?.id !== manager.id) {
+    throw new Error('The review was saved, but your session changed. Sign in and refresh the rider.');
+  }
+  useAuthStore.setState(s => ({ allUsers: [...s.allUsers.filter(u => u.id !== saved.id), saved] }));
+}
+
 export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   user: null,
   allUsers: [DEFAULT_MANAGER, ...DEMO_RIDERS],
@@ -97,7 +118,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
       const refreshedSelf = s.user ? remoteUsers.find(u => u.id === s.user!.id) : undefined;
       return {
         allUsers: mergedUsers,
-        user: refreshedSelf ? (refreshedSelf.role === s.user?.role ? refreshedSelf : null) : s.user,
+        user: refreshedSelf ? (refreshedSelf.role === s.user?.role && refreshedSelf.onboardingComplete !== false ? refreshedSelf : null) : s.user,
         usersLoaded: true,
       };
     });
@@ -110,7 +131,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     const profile = await usersApi.fetchById(current.id);
     // Do not resurrect a logged-out/replaced session after an async request.
     if (authGeneration !== generation || get().user?.id !== current.id) return null;
-    if (!profile || profile.role !== current.role) {
+    if (!profile || profile.role !== current.role || profile.onboardingComplete === false) {
       set({ user: null, otpPending: null });
       return null;
     }
@@ -156,13 +177,14 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   // ── Direct auth (OTP removed for now — will be re-added later) ──────
   // Contact lookup is not proof of ownership. Only a matching remote row for
   // the requested role is used; local/demo data never creates a session.
-  loginDirect: async (emailOrPhone, role) => {
+  loginDirect: async (emailOrPhone, role, expectedProfileId) => {
     const generation = ++authGeneration;
     set({ user: null, otpPending: null });
     const contact = emailOrPhone.trim();
     const method = contact.includes('@') ? 'email' : 'phone';
     let user = await usersApi.findByContact(contact, method, role);
-    if (generation !== authGeneration || !user || user.role !== role) return false;
+    if (generation !== authGeneration || !user || user.role !== role ||
+        (expectedProfileId && user.id !== expectedProfileId)) return false;
 
     // Re-read the customer profile before navigating so both the current user
     // and the cached list reflect the latest row, not a stale local profile.
@@ -170,7 +192,8 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
       user = await usersApi.fetchById(user.id);
       if (!user || user.role !== 'customer') return false;
     }
-    if (generation !== authGeneration) return false;
+    if (generation !== authGeneration || (expectedProfileId && user.id !== expectedProfileId)) return false;
+    if (user.onboardingComplete === false) throw new Error('Finish Google onboarding before signing in to this account.');
     const storedContact = user[method];
     if (!storedContact || (method === 'email'
       ? storedContact.toLowerCase() !== contact.toLowerCase()
@@ -207,6 +230,21 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     if (generation !== authGeneration) throw new Error('Your session changed. Please sign in to your new account.');
     set(s => ({ allUsers: [...s.allUsers.filter(u => u.id !== newRider.id), newRider], user: newRider, otpPending: null }));
     // Preserve the rider's daylight-friendly default after confirmed signup.
+    useThemeStore.getState().setTheme('light');
+  },
+
+  signupGoogleCustomer: async (data) => {
+    const generation = ++authGeneration;
+    const profile = await usersApi.registerGoogleCustomer(data);
+    if (generation !== authGeneration) throw new Error('Your session changed. Please sign in to your new account.');
+    set(s => ({ allUsers: [...s.allUsers.filter(u => u.id !== profile.id), profile], user: profile, otpPending: null }));
+  },
+
+  signupGoogleRider: async (data) => {
+    const generation = ++authGeneration;
+    const profile = await usersApi.registerGoogleRider(data);
+    if (generation !== authGeneration) throw new Error('Your session changed. Please sign in to your new account.');
+    set(s => ({ allUsers: [...s.allUsers.filter(u => u.id !== profile.id), profile], user: profile, otpPending: null }));
     useThemeStore.getState().setTheme('light');
   },
 
@@ -261,11 +299,15 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     return otp;
   },
 
-  logout: () => {
+  clearAppSession: () => {
     authGeneration++;
+    set({ user: null, otpPending: null });
+  },
+
+  logout: () => {
+    get().clearAppSession();
     // Also end the Google session, so the next visit does not sign straight back in.
     void supabase.auth.signOut();
-    set({ user: null, otpPending: null });
   },
 
   updateProfile: (data) => set(s => {
@@ -286,18 +328,17 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     };
   }),
 
-  updateRiderVerification: async (data) => {
+  updateRiderVerification: async (files) => {
     const current = get().user;
-    if (!current || current.role !== 'rider') return;
-    const patch = { ...data, status: 'pending' as const };
-    const updated = { ...current, ...patch } as RiderProfile;
-    set(s => ({ user: updated, allUsers: s.allUsers.map(u => u.id === updated.id ? updated : u) }));
-    await usersApi.update(updated.id, {
-      national_id_url: updated.nationalIdUrl || null,
-      photo_url: updated.photoUrl || null,
-      selfie_url: (updated as RiderProfile & { selfieUrl?: string }).selfieUrl || null,
-      status: 'pending',
-    });
+    const generation = authGeneration;
+    if (!current || current.role !== 'rider') throw new Error('Rider sign-in is required.');
+    // Only the validated server submission may reset status to pending/offline;
+    // never cache a document path or report success from an optimistic write.
+    const saved = await usersApi.updateRiderVerification(current.id, files);
+    if (authGeneration !== generation || get().user?.id !== current.id) {
+      throw new Error('Your submission was saved, but your session changed. Sign in and refresh your rider status.');
+    }
+    set(s => ({ user: saved, allUsers: [...s.allUsers.filter(u => u.id !== saved.id), saved] }));
   },
 
   addContact: (type, value) => set(s => {
@@ -310,26 +351,9 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     };
   }),
 
-  approveRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'approved' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'approved' as RiderStatus } : u),
-    }));
-  },
-
-  rejectRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'rejected' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'rejected' as RiderStatus } : u),
-    }));
-  },
-
-  suspendRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'suspended' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'suspended' as RiderStatus } : u),
-    }));
-  },
+  approveRider: (riderId, reviewed) => saveRiderReview(riderId, 'approved', reviewed),
+  rejectRider: (riderId, reviewed) => saveRiderReview(riderId, 'rejected', reviewed),
+  suspendRider: (riderId, reviewed) => saveRiderReview(riderId, 'suspended', reviewed),
 
   // ── Remote sync handlers (invoked by syncService) ──────────────────
   applyRemoteRiderPresence: (remoteRider) => {

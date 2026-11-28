@@ -12,12 +12,14 @@ import { DiscountSettings } from '../lib/discounts';
 import { cn, formatCurrency, formatDate, timeAgo } from '../lib/utils';
 import { RiderProfile, PriceRule } from '../lib/types';
 import MapView from '../components/MapView';
+import RiderVerificationEvidence from '../components/RiderVerificationEvidence';
+import { showToast } from '../components/Toast';
 
 type Tab = 'overview' | 'orders' | 'riders' | 'map' | 'pricing' | 'content';
 
 export default function ManagerDashboard() {
   const dk = useThemeStore(s => s.theme === 'dark');
-  const { user, getRiders, getCustomers, approveRider, rejectRider, suspendRider } = useAuthStore();
+  const { user, getRiders, getCustomers, loadUsers, approveRider, rejectRider, suspendRider } = useAuthStore();
   // Hooks must all run before the early return below (signing out makes user null).
   const confirmCommissionPayment = useAuthStore(st => st.confirmCommissionPayment);
   const { orders, getTotalRevenue } = useOrderStore();
@@ -68,7 +70,33 @@ export default function ManagerDashboard() {
   const [newOverridePrice, setNewOverridePrice] = useState('');
   const [orderFilter, setOrderFilter] = useState<'active' | 'available' | 'completed'>('active');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [reviewingRider, setReviewingRider] = useState(false);
+  const [refreshingRiders, setRefreshingRiders] = useState(false);
   const selectedRiderId = searchParams.get('rider');
+
+  useEffect(() => {
+    if (user?.role === 'manager' && tab === 'riders') void loadUsers();
+  }, [user?.id, user?.role, tab, loadUsers]);
+
+  const refreshRiders = async () => {
+    setRefreshingRiders(true);
+    try { await loadUsers(); }
+    finally { setRefreshingRiders(false); }
+  };
+
+  const reviewRider = async (rider: RiderProfile, decision: 'approved' | 'rejected' | 'suspended') => {
+    setReviewingRider(true);
+    try {
+      const reviewed = { photoUrl: rider.photoUrl };
+      if (decision === 'approved') await approveRider(rider.id, reviewed);
+      else if (decision === 'rejected') await rejectRider(rider.id, reviewed);
+      else await suspendRider(rider.id, reviewed);
+      showToast({ title: 'Rider review saved', message: `The rider is now ${decision}.`, type: 'success' });
+    } catch (err) {
+      console.warn('[ManagerDashboard] Rider review failed:', err);
+      showToast({ title: 'Review not confirmed', message: err instanceof Error ? err.message : 'Refresh the rider and review the latest documents. Also check onboarding and your manager Google sign-in.', type: 'error' });
+    } finally { setReviewingRider(false); }
+  };
 
   useEffect(() => {
     if (requestedTab && ['overview', 'orders', 'riders', 'map', 'pricing', 'content'].includes(requestedTab)) setTab(requestedTab);
@@ -219,13 +247,21 @@ export default function ManagerDashboard() {
             const selectedRider = selectedRiderId ? riders.find(r => r.id === selectedRiderId) : undefined;
             if (selectedRider) return (
               <div className="space-y-5">
-                <button type="button" onClick={closeRider} className={cn('inline-flex items-center gap-2 text-sm font-bold', dk ? 'text-white/60 hover:text-white' : 'text-gray-500 hover:text-gray-900')}><ArrowLeft size={17} /> Back to riders</button>
+                <div className="flex items-center justify-between gap-3">
+                  <button type="button" onClick={closeRider} className={cn('inline-flex items-center gap-2 text-sm font-bold', dk ? 'text-white/60 hover:text-white' : 'text-gray-500 hover:text-gray-900')}><ArrowLeft size={17} /> Back to riders</button>
+                  <button type="button" disabled={refreshingRiders} onClick={() => void refreshRiders()} className="text-sm font-bold text-brand disabled:opacity-60">{refreshingRiders ? 'Refreshing…' : 'Refresh rider'}</button>
+                </div>
                 <div className={cn('rounded-3xl border p-5 md:p-7', dk ? 'border-white/10 bg-surface-dark-3' : 'border-gray-200 bg-white')}>
                   <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
                     <div className="flex items-center gap-4"><div className="flex h-16 w-16 items-center justify-center rounded-full bg-brand text-2xl font-black text-white">{selectedRider.name[0]}</div><div><h2 className={cn('text-2xl font-black', dk ? 'text-white' : 'text-gray-900')}>{selectedRider.name}</h2><p className="text-sm capitalize text-gray-500">{selectedRider.vehicleType} · {selectedRider.vehiclePlate}</p></div></div>
-                    <div className="flex gap-2"><span className={cn('rounded-full px-3 py-1 text-xs font-bold capitalize', selectedRider.status === 'approved' ? 'bg-success/10 text-success' : selectedRider.status === 'pending' ? 'bg-warning/10 text-warning' : 'bg-danger/10 text-danger')}>{selectedRider.status}</span>{selectedRider.status === 'pending' && <><button onClick={() => approveRider(selectedRider.id)} className="rounded-full bg-success px-3 py-1 text-xs font-bold text-white">Approve</button><button onClick={() => rejectRider(selectedRider.id)} className="rounded-full bg-danger px-3 py-1 text-xs font-bold text-white">Reject</button></>}</div>
+                    <div className="flex gap-2"><span className={cn('rounded-full px-3 py-1 text-xs font-bold capitalize', selectedRider.status === 'approved' ? 'bg-success/10 text-success' : selectedRider.status === 'pending' ? 'bg-warning/10 text-warning' : 'bg-danger/10 text-danger')}>{selectedRider.status}</span>
+                      {selectedRider.status !== 'approved' && <button disabled={reviewingRider || selectedRider.onboardingComplete === false} onClick={() => void reviewRider(selectedRider, 'approved')} className="rounded-full bg-success px-3 py-1 text-xs font-bold text-white disabled:opacity-50">Approve</button>}
+                      {selectedRider.status === 'pending' && <button disabled={reviewingRider} onClick={() => void reviewRider(selectedRider, 'rejected')} className="rounded-full bg-danger px-3 py-1 text-xs font-bold text-white disabled:opacity-50">Reject</button>}
+                      {selectedRider.status === 'approved' && <button disabled={reviewingRider} onClick={() => void reviewRider(selectedRider, 'suspended')} className="rounded-full bg-danger px-3 py-1 text-xs font-bold text-white disabled:opacity-50">Suspend</button>}
+                    </div>
                   </div>
-                  <div className="grid gap-5 md:grid-cols-2"><div className={cn('rounded-2xl border p-4', dk ? 'border-white/10 bg-surface-dark-2' : 'border-gray-200 bg-gray-50')}><h3 className={cn('mb-3 font-bold', dk ? 'text-white' : 'text-gray-900')}>National ID / document</h3>{selectedRider.nationalIdUrl ? <img src={selectedRider.nationalIdUrl} alt={`${selectedRider.name} national ID`} className="max-h-72 w-full rounded-xl object-contain" /> : <p className="text-sm text-gray-500">No document uploaded yet.</p>}</div><div className={cn('rounded-2xl border p-4', dk ? 'border-white/10 bg-surface-dark-2' : 'border-gray-200 bg-gray-50')}><h3 className={cn('mb-3 font-bold', dk ? 'text-white' : 'text-gray-900')}>Profile photo</h3>{selectedRider.photoUrl ? <img src={selectedRider.photoUrl} alt={`${selectedRider.name} verification photo`} className="max-h-72 w-full rounded-xl object-contain" /> : <p className="text-sm text-gray-500">No photo uploaded yet.</p>}</div></div>
+                  {selectedRider.onboardingComplete === false && <p className="mb-4 text-sm text-warning">This rider has not finished Google onboarding yet.</p>}
+                  <RiderVerificationEvidence key={`${selectedRider.id}:${selectedRider.photoUrl ?? ''}`} rider={selectedRider} dk={dk} />
                   <div className={cn('mt-5 grid gap-3 rounded-2xl p-4 text-sm sm:grid-cols-3', dk ? 'bg-surface-dark-2 text-white/65' : 'bg-gray-50 text-gray-600')}><span>Email: {selectedRider.email || '—'}</span><span>Phone: {selectedRider.phone || '—'}</span><span>Availability: {selectedRider.availability}</span></div>
                 </div>
               </div>
@@ -246,7 +282,8 @@ export default function ManagerDashboard() {
                   ))}
                 </div>
               </section>
-            )}<div><h2 className={cn('text-2xl font-black', dk ? 'text-white' : 'text-gray-900')}>Riders & verification</h2><p className="mt-1 text-sm text-gray-500">Review accepted riders and applications waiting for document approval.</p></div><section><div className="mb-3 flex items-center justify-between"><h3 className={cn('font-bold', dk ? 'text-white' : 'text-gray-900')}>Accepted riders ({riders.filter(r => r.status === 'approved').length})</h3><span className="text-xs text-success">Ready to work</span></div><div className="space-y-3">{riders.filter(r => r.status === 'approved').map(renderRider)}</div></section><section><div className="mb-3 flex items-center justify-between"><h3 className={cn('font-bold', dk ? 'text-white' : 'text-gray-900')}>Pending verification ({pendingRiders.length})</h3><span className="text-xs text-warning">Needs review</span></div><div className="space-y-3">{pendingRiders.length ? pendingRiders.map(renderRider) : <p className="rounded-2xl border border-dashed border-gray-300 p-6 text-center text-sm text-gray-500">No riders are waiting for verification.</p>}</div></section></div>;
+            )}<div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className={cn('text-2xl font-black', dk ? 'text-white' : 'text-gray-900')}>Riders & verification</h2><p className="mt-1 text-sm text-gray-500">Review accepted riders and applications waiting for document approval.</p></div><button type="button" disabled={refreshingRiders} onClick={() => void refreshRiders()} className="text-sm font-bold text-brand disabled:opacity-60">{refreshingRiders ? 'Refreshing…' : 'Refresh riders'}</button></div><section><div className="mb-3 flex items-center justify-between"><h3 className={cn('font-bold', dk ? 'text-white' : 'text-gray-900')}>Accepted riders ({riders.filter(r => r.status === 'approved').length})</h3><span className="text-xs text-success">Ready to work</span></div><div className="space-y-3">{riders.filter(r => r.status === 'approved').map(renderRider)}</div></section><section><div className="mb-3 flex items-center justify-between"><h3 className={cn('font-bold', dk ? 'text-white' : 'text-gray-900')}>Pending verification ({pendingRiders.length})</h3><span className="text-xs text-warning">Needs review</span></div><div className="space-y-3">{pendingRiders.length ? pendingRiders.map(renderRider) : <p className="rounded-2xl border border-dashed border-gray-300 p-6 text-center text-sm text-gray-500">No riders are waiting for verification.</p>}</div></section>
+            {riders.some(r => r.status === 'rejected' || r.status === 'suspended') && <section><h3 className={cn('mb-3 font-bold', dk ? 'text-white' : 'text-gray-900')}>Rejected or suspended riders</h3><div className="space-y-3">{riders.filter(r => r.status === 'rejected' || r.status === 'suspended').map(renderRider)}</div></section>}</div>;
           })()}
 
           {tab === 'map' && (

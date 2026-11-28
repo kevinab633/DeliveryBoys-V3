@@ -16,6 +16,7 @@ import { showToast } from '../components/Toast';
 import { VehicleType, OrderType } from '../lib/types';
 import LocationSearch from '../components/LocationSearch';
 import MapView from '../components/MapView';
+import RiderPhoto from '../components/RiderPhoto';
 import { reverseGeocode } from '../lib/locations';
 
 const vehicles: { type: VehicleType; icon: typeof Bike; label: string; desc: string }[] = [
@@ -709,13 +710,11 @@ export default function Book() {
       <div className="relative w-24 h-24 mx-auto">
         <div className="absolute inset-0 rounded-full bg-success/20 animate-pulse" />
         <div className="absolute inset-1 rounded-full overflow-hidden ring-4 ring-success/30">
-          {assignedRider?.photoUrl ? (
-            <img src={assignedRider.photoUrl} alt={activeOrder?.riderName} className="w-full h-full object-cover" />
-          ) : (
+          <RiderPhoto rider={assignedRider} alt={activeOrder?.riderName || 'Assigned rider'} className="w-full h-full object-cover" fallback={
             <div className="w-full h-full bg-success flex items-center justify-center text-white text-3xl font-black">
               {activeOrder?.riderName?.[0] || 'R'}
             </div>
-          )}
+          } />
         </div>
       </div>
       <div>

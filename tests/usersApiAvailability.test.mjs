@@ -7,6 +7,7 @@ let response = { data: null, error: null };
 const query = {
   update: patch => { calls.push(['update', patch]); return query; },
   eq: (key, value) => { calls.push(['eq', key, value]); return query; },
+  is: (key, value) => { calls.push(['is', key, value]); return query; },
   select: value => { calls.push(['select', value]); return query; },
   maybeSingle: async () => response,
 };
@@ -41,4 +42,16 @@ test('stale online values on non-approved rows are displayed offline, and write 
   }
   response = { data: null, error: new Error('network failure') };
   await assert.rejects(usersApi.setRiderAvailability('r', 'online'), /network failure/);
+});
+
+test('manager reviews compare the observed photo/evidence revision, including legacy and null values', async () => {
+  for (const [photo, method] of [[undefined, 'is'], ['', 'eq'], ['https://legacy.test/p.jpg', 'eq'], ['rider-profile-photo:v1:old', 'eq']]) {
+    calls.length = 0; response = { data: { ...row('approved', 'offline'), photo_url: photo ?? null }, error: null };
+    const saved = await usersApi.reviewRider('r', 'approved', photo);
+    assert.equal(saved.status, 'approved');
+    assert.ok(calls.some(c => c[0] === method && c[1] === 'photo_url' && c[2] === (photo ?? null)));
+    if (photo === '') assert.equal(saved.photoUrl, '');
+  }
+  calls.length = 0; response = { data: null, error: null };
+  await assert.rejects(usersApi.reviewRider('r', 'approved', 'rider-profile-photo:v1:stale'), /Refresh and review/);
 });

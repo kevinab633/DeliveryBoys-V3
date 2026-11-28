@@ -15,6 +15,8 @@ export interface User {
   avatar?: string;
   createdAt: number;
   verified: boolean;
+  /** False only for a Google profile awaiting its onboarding form. */
+  onboardingComplete?: boolean;
 }
 
 export interface RiderProfile extends User {

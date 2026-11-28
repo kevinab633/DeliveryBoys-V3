@@ -323,7 +323,6 @@ export const syncService = {
     riderName: string,
     riderPhone?: string,
     acceptedAt = Date.now(),
-    persist = true,
   ) {
     emitSyncEvent({
       type: 'ORDER_ACCEPTED',
@@ -334,13 +333,8 @@ export const syncService = {
       riderPhone,
       acceptedAt,
     });
-    // The verified flow already committed the assignment atomically via RPC.
-    if (persist) void syncService.updateOrderInDatabase(orderId, {
-      status: 'accepted',
-      riderId,
-      riderName,
-      acceptedAt,
-    });
+    // The acceptance RPC has already committed the assignment. Broadcasts
+    // must never persist a second, client-selected assignment.
   },
 
   /**
@@ -454,11 +448,13 @@ export const syncService = {
    * Update order in Supabase Postgres table.
    */
   async updateOrderInDatabase(orderId: string, updates: Partial<Order>) {
+    if (updates.status === 'accepted' || updates.riderId !== undefined || updates.riderName !== undefined) {
+      console.warn('[SyncService] Assignments must use the server acceptance operation.');
+      return;
+    }
     try {
       const payload: any = { updated_at: new Date().toISOString() };
       if (updates.status) payload.status = updates.status;
-      if (updates.riderId) payload.rider_id = updates.riderId;
-      if (updates.riderName) payload.rider_name = updates.riderName;
       if (updates.riderLocation) payload.rider_location = updates.riderLocation;
       if (updates.cancelReason) payload.cancel_reason = updates.cancelReason;
       if (updates.dispatchedTo) payload.dispatched_to = updates.dispatchedTo;

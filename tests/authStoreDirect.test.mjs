@@ -37,6 +37,10 @@ beforeEach(() => {
     upsert: async (...args) => { calls.push(['upsert', ...args]); },
     registerCustomer: async data => { calls.push(['registerCustomer', data]); return customer(data); },
     registerRider: async data => { calls.push(['registerRider', data]); return rider(data); },
+    registerGoogleCustomer: async data => { calls.push(['registerGoogleCustomer', data]); return customer(data); },
+    registerGoogleRider: async data => { calls.push(['registerGoogleRider', data]); return rider(data); },
+    reviewRider: async (id, status) => { calls.push(['reviewRider', id, status]); return rider({ id, status }); },
+    updateRiderVerification: async (...args) => { calls.push(['updateRiderVerification', ...args]); return rider({ status: 'pending', availability: 'offline' }); },
     setRiderAvailability: async (...args) => { calls.push(['availability', ...args]); return null; },
   });
   useAuthStore.setState({ user: null, allUsers: [], usersLoaded: true, otpPending: null });
@@ -168,6 +172,74 @@ test('profile editing preserves role and approval while still updating normal fi
   assert.deepEqual(calls, [['update', 'rider-1', { name: 'Edited Rider' }]]);
   useAuthStore.getState().addContact('phone', '+2332');
   assert.deepEqual(calls.at(-1), ['update', 'rider-1', { phone: '+2332' }]);
+});
+
+test('manager decisions update local approval only after the server confirms them', async () => {
+  const manager = customer({ id: 'manager', role: 'manager' });
+  const pending = rider();
+  useAuthStore.setState({ user: manager, allUsers: [manager, pending] });
+  let resolve;
+  api.reviewRider = () => new Promise(r => { resolve = r; });
+  const review = useAuthStore.getState().approveRider(pending.id);
+  assert.equal(useAuthStore.getState().allUsers.find(u => u.id === pending.id).status, 'pending');
+  resolve(rider({ status: 'approved' }));
+  await review;
+  assert.equal(useAuthStore.getState().allUsers.find(u => u.id === pending.id).status, 'approved');
+  api.reviewRider = async () => { throw new Error('Manager session required'); };
+  await assert.rejects(useAuthStore.getState().rejectRider(pending.id), /Manager session/);
+  assert.equal(useAuthStore.getState().allUsers.find(u => u.id === pending.id).status, 'approved');
+});
+
+test('manager review uses the rendered evidence revision, not a later store refresh', async () => {
+  const manager = customer({ id: 'manager', role: 'manager' });
+  const latest = rider({ photoUrl: 'rider-profile-photo:v1:new' });
+  useAuthStore.setState({ user: manager, allUsers: [manager, latest] });
+  api.reviewRider = async (...args) => { calls.push(['reviewRider', ...args]); throw new Error('Refresh and review latest'); };
+  await assert.rejects(useAuthStore.getState().approveRider(latest.id, { photoUrl: 'rider-profile-photo:v1:old' }), /Refresh/);
+  assert.deepEqual(calls.at(-1), ['reviewRider', latest.id, 'approved', 'rider-profile-photo:v1:old']);
+  assert.equal(useAuthStore.getState().allUsers.find(u => u.id === latest.id).status, 'pending');
+});
+
+test('a confirmed submission or review cannot report success into a replaced app session', async () => {
+  const pending = rider();
+  useAuthStore.setState({ user: pending, allUsers: [pending] });
+  let resolve;
+  api.updateRiderVerification = () => new Promise(r => { resolve = r; });
+  const submission = useAuthStore.getState().updateRiderVerification({});
+  useAuthStore.getState().logout();
+  resolve(rider({ status: 'pending', availability: 'offline' }));
+  await assert.rejects(submission, /submission was saved, but your session changed/);
+  assert.equal(useAuthStore.getState().user, null);
+
+  const manager = customer({ id: 'manager', role: 'manager' });
+  useAuthStore.setState({ user: manager, allUsers: [manager, pending] });
+  api.reviewRider = () => new Promise(r => { resolve = r; });
+  const review = useAuthStore.getState().approveRider(pending.id);
+  useAuthStore.getState().logout();
+  resolve(rider({ status: 'approved' }));
+  await assert.rejects(review, /review was saved, but your session changed/);
+  assert.equal(useAuthStore.getState().user, null);
+});
+
+test('verification changes to pending/offline only after the server confirms and never caches proof', async () => {
+  const rejected = rider({ status: 'rejected' });
+  const files = { nationalId: { type: 'image/jpeg' }, selfie: { type: 'image/png' }, profileDataUrl: 'profile' };
+  useAuthStore.setState({ user: rejected, allUsers: [rejected] });
+  api.updateRiderVerification = async () => { throw new Error('schema unavailable'); };
+  await assert.rejects(useAuthStore.getState().updateRiderVerification(files), /schema unavailable/);
+  assert.equal(useAuthStore.getState().user.status, 'rejected');
+  let resolve;
+  api.updateRiderVerification = (...args) => { calls.push(['verification', ...args]); return new Promise(r => { resolve = r; }); };
+  const submission = useAuthStore.getState().updateRiderVerification(files);
+  assert.equal(useAuthStore.getState().user.status, 'rejected');
+  resolve(rider({ status: 'pending', availability: 'offline', photoUrl: 'rider-profile-photo:v1:revision' }));
+  await submission;
+  assert.equal(useAuthStore.getState().user.status, 'pending');
+  assert.equal(useAuthStore.getState().user.availability, 'offline');
+  assert.equal(useAuthStore.getState().user.nationalIdUrl, undefined);
+  assert.equal(useAuthStore.getState().user.selfieUrl, undefined);
+  assert.deepEqual(calls.at(-1), ['verification', 'rider-1', files]);
+  assert.ok(!JSON.stringify(useAuthStore.getState().user).includes('profileDataUrl'));
 });
 
 test('refresh invalidates missing or role-changed saved profiles and cannot undo logout', async () => {

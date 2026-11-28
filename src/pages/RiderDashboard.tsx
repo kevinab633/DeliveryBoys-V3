@@ -1003,7 +1003,7 @@ function OrderDetailOverlay({ order, dk, canAccept, onClose, onAccept, onDecline
 export default function RiderDashboard() {
   const dk = useThemeStore(s => s.theme === 'dark');
   const { user, setRiderAvailability, updateRiderLocation, persistRiderLocation, refreshCurrentUser } = useAuthStore();
-  const { orders, acceptOrder, acceptOrderSecure, updateOrderStatus, getPendingOrders, getOrdersByRider, fetchOrders } = useOrderStore();
+  const { orders, acceptOrderSecure, updateOrderStatus, getPendingOrders, getOrdersByRider, fetchOrders } = useOrderStore();
   const [tab, setTab] = useState<'available' | 'my'>('available');
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [savingAvailability, setSavingAvailability] = useState(false);
@@ -1233,12 +1233,13 @@ export default function RiderDashboard() {
   if (!rider || rider.role !== 'rider') return <div className="pt-20 min-h-screen flex items-center justify-center"><p className={dk ? 'text-white/50' : 'text-text-light-2'}>Please sign in as a rider.</p></div>;
 
   const approved = isApprovedRider(rider);
+  const canAccept = approved && rider.availability === 'online';
   const reviewHeading = rider.status === 'pending' ? 'Application under review'
     : rider.status === 'rejected' ? 'Application needs attention'
     : rider.status === 'suspended' ? 'Rider account suspended' : 'Approval required';
 
-  // ── Accept (first-come-first-served via orderStore guard) ───────
-  // Lifecycle notifications (customer + rider) fire inside acceptOrder.
+  // ── Accept (first-come-first-served by the database RPC) ─────────
+  // Lifecycle notifications fire only after the server confirms assignment.
   const handleAccept = async (order: Order) => {
     let ok: boolean;
     try {
@@ -1247,11 +1248,11 @@ export default function RiderDashboard() {
         showToast({ title: 'Approval required', message: 'Only approved riders can accept rides.', type: 'warning' });
         return;
       }
-      // Never enable this preview on the deployed app until server policies,
-      // identity migration and the statement scheduler are complete.
-      ok = import.meta.env.DEV && import.meta.env.VITE_VERIFIED_AUTH_PREVIEW === 'true'
-        ? await acceptOrderSecure(order.id)
-        : acceptOrder(order.id, fresh.id, fresh.name);
+      if (fresh.availability !== 'online') {
+        showToast({ title: 'Go online first', message: 'Only online riders can accept rides.', type: 'warning' });
+        return;
+      }
+      ok = await acceptOrderSecure(order.id);
     } catch (err) {
       showToast({ title: 'Unable to accept order', message: err instanceof Error ? err.message : 'Please try again.', type: 'error' });
       return;
@@ -1311,16 +1312,19 @@ export default function RiderDashboard() {
                 {approved ? 'Approved' : rider.status === 'pending' ? 'Pending Approval' : rider.status}
               </span>
             </div>
-            <button disabled={!approved || savingAvailability} onClick={async () => {
-              setSavingAvailability(true);
-              const saved = await setRiderAvailability(rider.availability === 'online' ? 'offline' : 'online');
-              setSavingAvailability(false);
-              if (!saved) showToast({ title: 'Availability not saved', message: 'Check your approval status and connection, then try again.', type: 'warning' });
-            }}
-              className={cn('flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm transition disabled:opacity-60',
-                approved && rider.availability === 'online' ? 'bg-success text-white' : dk ? 'bg-surface-dark-3 text-white/50' : 'bg-surface-light-3 text-text-light-2')}>
-              {savingAvailability ? 'Updating…' : !approved ? 'Awaiting approval' : rider.availability === 'online' ? <><Power size={16} /> Online</> : <><PowerOff size={16} /> Go Online</>}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {approved && <Link to="/rider/verification" className="rounded-xl border border-brand px-4 py-2.5 text-sm font-bold text-brand">Update verification</Link>}
+              <button disabled={!approved || savingAvailability} onClick={async () => {
+                setSavingAvailability(true);
+                const saved = await setRiderAvailability(rider.availability === 'online' ? 'offline' : 'online');
+                setSavingAvailability(false);
+                if (!saved) showToast({ title: 'Availability not saved', message: 'Check your approval status and connection, then try again.', type: 'warning' });
+              }}
+                className={cn('flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm transition disabled:opacity-60',
+                  approved && rider.availability === 'online' ? 'bg-success text-white' : dk ? 'bg-surface-dark-3 text-white/50' : 'bg-surface-light-3 text-text-light-2')}>
+                {savingAvailability ? 'Updating…' : !approved ? 'Awaiting approval' : rider.availability === 'online' ? <><Power size={16} /> Online</> : <><PowerOff size={16} /> Go Online</>}
+              </button>
+            </div>
           </div>
 
           {!approved && <section role="status" className={cn('mt-6 rounded-2xl border p-6', dk ? 'border-white/10 bg-surface-dark-2' : 'border-gray-200 bg-gray-50')}>
@@ -1338,7 +1342,7 @@ export default function RiderDashboard() {
               }} className="rounded-full bg-brand px-5 py-3 text-sm font-bold text-white disabled:opacity-60">
                 {checkingStatus ? 'Checking…' : 'Refresh status'}
               </button>
-              {(rider.status === 'pending' || rider.status === 'rejected') && <Link to="/rider/verification" className="rounded-full border border-brand px-5 py-3 text-sm font-bold text-brand">Review verification documents</Link>}
+              <Link to="/rider/verification" className="rounded-full border border-brand px-5 py-3 text-sm font-bold text-brand">Review verification documents</Link>
             </div>
           </section>}
 
@@ -1404,7 +1408,7 @@ export default function RiderDashboard() {
                         className={cn('px-4 py-2 rounded-lg text-sm font-semibold transition', dk ? 'bg-surface-dark-2 text-white/70 hover:bg-white/5' : 'bg-surface-light-2 text-text-light-2 hover:bg-surface-light-3')}>
                         <Eye size={14} className="inline mr-1" /> View
                       </button>
-                      <button disabled={!approved} onClick={(e) => { e.stopPropagation(); handleAccept(o); }}
+                      <button disabled={!canAccept} onClick={(e) => { e.stopPropagation(); handleAccept(o); }}
                         className="px-4 py-2 rounded-full text-sm font-bold bg-brand text-white hover:bg-brand-dark transition disabled:cursor-not-allowed disabled:opacity-50">Accept</button>
                     </div>
                   </motion.div>
@@ -1454,7 +1458,7 @@ export default function RiderDashboard() {
       )}
 
       {/* ── Ringing incoming-order modal ─────────────────────────── */}
-      {approved && ringingOrder && liveRinging && (
+      {canAccept && ringingOrder && liveRinging && (
         <IncomingOrderModal
           order={liveRinging}
           taken={ringingTaken}
@@ -1471,7 +1475,7 @@ export default function RiderDashboard() {
         <OrderDetailOverlay
           order={liveDetail}
           dk={dk}
-          canAccept={approved}
+          canAccept={canAccept}
           onClose={() => setDetailOrder(null)}
           onAccept={() => handleAccept(liveDetail)}
           onDecline={() => handleDeclineAndClose(liveDetail)}

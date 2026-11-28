@@ -152,3 +152,102 @@ and does not drop any column, table, or policy.
 ```sql
 drop function if exists public.save_signup_name(text);
 ```
+
+## PR #8 rider server guard rollback (not applied)
+
+`supabase/migrations/20261130000300_rider_server_guard.sql` has **not** been
+applied by this PR. Before any owner-approved deployment or rollback, verify
+that these function/trigger names are still the ones installed by this
+migration and that no later release depends on them. The existing users/orders
+policies, `public.is_manager()`, `auth_user_id` link guard and user/order data
+are left untouched. The additive `onboarding_completed` and `selfie_url`
+columns, private onboarding/verification tables and the private bucket and its
+objects are retained. The previous step-2 function definition is restored.
+
+The rollback **quarantines** the retained bucket using a restrictive policy,
+even if some unrelated storage policy allows broad access. It retains the three
+`deliveryboys_pr8_bucket_isolate_*` bucket mutation policies so ordinary clients
+cannot make it public, and removes the verification RPCs and their normal
+object policies; neither riders nor managers can access the retained documents
+until a reviewed recovery restores access. Trusted owner/service roles may bypass
+RLS. The public *profile-photo-only* RPC
+and its small JPEG table are retained for the new client; older clients do not
+understand new `photo_url` markers, so coordinate a photo recovery or keep a
+compatible client. Never make the evidence bucket public to restore photos.
+The migration removes the quarantine policy when it is safely reapplied.
+
+Removing these protections restores the old, insecure direct-write behavior,
+including the ability to put data in the publicly readable `selfie_url` column.
+Disable old verification uploads until a privacy-safe recovery is ready. The
+updated app's onboarding, registration, verification and acceptance RPC calls
+will fail closed; coordinate rollback with the matching client. Incomplete
+profiles, bound identities, uploaded images and retained photo markers need an
+owner-reviewed recovery plan. The following is a review note, **not an instruction to run
+against live without the owner's explicit authorization**:
+
+```sql
+begin;
+-- Keep the bucket private and inaccessible even in the presence of wildcard
+-- storage policies. The bucket mutation restrictions are retained. This
+-- object quarantine is removed by a reviewed reapplication.
+drop policy if exists deliveryboys_pr8_verification_quarantine on storage.objects;
+create policy deliveryboys_pr8_verification_quarantine on storage.objects as restrictive for all to public
+  using (bucket_id is distinct from 'rider-verification')
+  with check (bucket_id is distinct from 'rider-verification');
+drop policy if exists deliveryboys_pr8_verification_insert on storage.objects;
+drop policy if exists deliveryboys_pr8_verification_select on storage.objects;
+drop policy if exists deliveryboys_pr8_verification_isolate_insert on storage.objects;
+drop policy if exists deliveryboys_pr8_verification_isolate_select on storage.objects;
+drop policy if exists deliveryboys_pr8_verification_isolate_update on storage.objects;
+drop policy if exists deliveryboys_pr8_verification_isolate_delete on storage.objects;
+
+drop trigger if exists rider_server_guard_orders on public.orders;
+drop trigger if exists rider_server_guard_users on public.users;
+drop function if exists deliveryboys_rider_guard.guard_order_assignment();
+drop function if exists deliveryboys_rider_guard.guard_user_fields();
+drop function if exists public.submit_rider_verification(text,text,text,text);
+drop function if exists public.prepare_rider_verification(text);
+drop function if exists public.rider_verification_documents(text);
+drop function if exists public.my_step1_manager_identity();
+drop function if exists public.rider_verification_can_upload(text,text);
+drop function if exists public.rider_verification_can_read(text,text);
+drop function if exists deliveryboys_rider_guard.verified_rider_id();
+drop function if exists deliveryboys_rider_guard.verified_manager();
+drop function if exists deliveryboys_rider_guard.has_verified_email();
+-- Keep public.rider_public_profile_photo and its private photo table for new clients.
+drop function if exists public.accept_delivery_order(uuid);
+drop function if exists public.complete_google_rider_onboarding(text,text,text,text,text,text);
+drop function if exists public.complete_google_customer_onboarding(text,text);
+drop function if exists public.begin_google_rider_onboarding();
+drop function if exists public.begin_google_customer_onboarding();
+drop function if exists public.register_direct_rider(text,text,text,text,text,text,text);
+drop function if exists public.register_direct_customer(text,text,text);
+drop function if exists deliveryboys_rider_guard.complete_google_onboarding(text,text,text,text,text,text,text);
+drop function if exists deliveryboys_rider_guard.begin_google_onboarding(text);
+drop function if exists deliveryboys_rider_guard.google_email();
+drop function if exists deliveryboys_rider_guard.register_profile(text,text,text,text,text,text,text,text);
+
+-- Definition observed on live before this proposed migration.
+create or replace function public.submit_step2_rider_application(p_vehicle_type text, p_vehicle_plate text)
+returns text language plpgsql security definer set search_path = pg_catalog as $$
+declare v_role text; v_status text;
+begin
+  if auth.uid() is null or not exists (
+    select 1 from auth.users a where a.id=auth.uid() and a.email_confirmed_at is not null
+  ) then raise exception 'Verified sign-in required' using errcode='42501'; end if;
+  if p_vehicle_type is null or p_vehicle_type not in ('motorcycle','car','van','truck')
+    or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40 then
+    raise exception 'Valid vehicle details required' using errcode='22023';
+  end if;
+  select u.role, u.status into v_role, v_status from public.users u where u.auth_user_id=auth.uid() for update;
+  if not found then raise exception 'Linked profile required' using errcode='42501'; end if;
+  if v_role <> 'customer' and not (v_role='rider' and v_status='pending') then
+    raise exception 'This account cannot submit a rider application' using errcode='42501';
+  end if;
+  update public.users u set role='rider', status='pending', vehicle_type=p_vehicle_type,
+    vehicle_plate=trim(p_vehicle_plate) where u.auth_user_id=auth.uid();
+  return 'pending';
+end;
+$$;
+commit;
+```

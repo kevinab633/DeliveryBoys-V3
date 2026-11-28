@@ -60,11 +60,9 @@ async function pushToDevice(userId: string, title: string, body: string) {
 }
 
 // ── Live sync (Supabase Realtime broadcast + cross-tab BroadcastChannel) ──
-// Optimistic-update pattern: every mutation applies to local state FIRST
-// (instant UX, works offline), then fans out through syncService, which
-// both broadcasts the change to other devices/tabs AND persists it to the
-// Supabase `orders` table in the background. If the network is down the
-// local copy simply stands until the next event or catch-up fetch.
+// Most existing lifecycle mutations still use optimistic local updates and
+// background sync. Acceptance is the exception: the database must confirm
+// the assignment before local state, broadcasts, or notifications change.
 
 // ── On-screen booking feedback (visible on mobile, no DevTools needed) ──
 function toastOnScreen(t: { title: string; message: string; type: 'success' | 'warning' | 'info' | 'error' }) {
@@ -105,8 +103,9 @@ interface OrderStore {
     orderType?: OrderType;
     scheduledFor?: number;
   }) => Order;
-  acceptOrder: (orderId: string, riderId: string, riderName: string) => boolean;
-  /** Development preview only: commit with verified server RPC before updating UI. */
+  /** Compatibility entry point; all acceptance uses the server RPC. */
+  acceptOrder: (orderId: string, riderId: string, riderName: string) => Promise<boolean>;
+  /** Commit with the server before updating UI, broadcasting or notifying. */
   acceptOrderSecure: (orderId: string) => Promise<boolean>;
   cancelOrder: (orderId: string) => void;
   updateOrderStatus: (orderId: string, status: OrderStatus) => void;
@@ -270,51 +269,41 @@ export const useOrderStore = create<OrderStore>()(persist((set, get) => ({
     return order;
   },
 
-  // Race-condition safety: only the FIRST rider to accept actually gets the
-  // order. If the order is no longer 'pending' (another rider won the race,
-  // or it was cancelled), this is a no-op and returns false.
-  acceptOrder: (orderId, riderId, riderName) => {
+  // Preserve the previous store entry point, but never accept optimistically
+  // or send a client-selected rider/name to the database.
+  acceptOrder: async (orderId, riderId) => {
     const current = useAuthStore.getState().user;
     if (!isApprovedRider(current) || current.id !== riderId) return false;
-    const order = get().orders.find(o => o.id === orderId);
-    if (!order || order.status !== 'pending') return false;
-    const acceptedAt = Date.now();
-    // Optimistic local update first…
-    set(s => ({
-      orders: s.orders.map(o => o.id === orderId ? { ...o, riderId, riderName, status: 'accepted' as OrderStatus, acceptedAt } : o),
-    }));
-
-    // Lifecycle notifications: accepted
-    const riderProfile = useAuthStore.getState().allUsers.find(u => u.id === riderId);
-    const riderPhone = riderProfile && 'phone' in riderProfile && riderProfile.phone
-      ? String(riderProfile.phone)
-      : undefined;
-    const phone = riderPhone ? ` Rider phone: ${riderPhone}.` : '';
-
-    // …then fan out to the customer's device (and persist) so their screen
-    // flips to "rider assigned" immediately.
-    try {
-      syncService.broadcastOrderAccepted(orderId, riderId, riderName, riderPhone, acceptedAt);
-    } catch (err) {
-      console.warn('[orderStore] broadcastOrderAccepted failed:', err);
-    }
-    pushNotify(order.customerId, 'Rider Assigned!', `A rider is on the way to pickup — ${riderName} accepted your order ${order.displayCode}.${phone}`);
-    pushNotify(riderId, 'Order Accepted', `You accepted order ${order.displayCode}. Head to the pickup point.`);
-    fireBrowserNotification('Rider Assigned', `${riderName} accepted order ${order.displayCode} — on the way to pickup.`);
-    return true;
+    return get().acceptOrderSecure(orderId);
   },
 
-  // Preview only until the verified identity, RLS and migration are ready.
-  // Do not optimistically announce an assignment the database might reject.
   acceptOrderSecure: async (orderId) => {
     const current = useAuthStore.getState().user;
     if (!isApprovedRider(current)) throw new Error('Rider approval is required to accept rides.');
+    if (current.availability !== 'online') throw new Error('Go online before accepting rides.');
+    // Do not let a stale contact-only app session accept using another user's
+    // Google session. The RPC independently verifies the Auth identity.
+    const { data, error } = await supabase.auth.getUser();
+    if (error || !data.user?.email || !data.user.email_confirmed_at || !current.email ||
+        data.user.email.trim().toLowerCase() !== current.email.trim().toLowerCase()) {
+      throw new Error('Sign in with Google using your rider account email to accept rides.');
+    }
+    if (useAuthStore.getState().user?.id !== current.id) throw new Error('Your session changed. Please try again.');
     const row = await requestSecureOrderAcceptance(supabase, orderId, current.id);
     const accepted = rowToOrder(row);
     get().__applyServerOrder(accepted);
-    syncService.broadcastOrderAccepted(orderId, current.id, accepted.riderName || current.name, current.phone, accepted.acceptedAt, false);
-    pushNotify(accepted.customerId, 'Rider Assigned!', `A rider is on the way to pickup — ${accepted.riderName || current.name} accepted order ${accepted.displayCode}.`);
+    try {
+      syncService.broadcastOrderAccepted(orderId, current.id, accepted.riderName || current.name, current.phone, accepted.acceptedAt);
+    } catch (err) {
+      // The assignment is already committed; a broadcast outage must not
+      // make the rider believe the server rejected it.
+      console.warn('[orderStore] broadcastOrderAccepted failed:', err);
+    }
+    const riderName = accepted.riderName || current.name;
+    const phone = current.phone ? ` Rider phone: ${current.phone}.` : '';
+    pushNotify(accepted.customerId, 'Rider Assigned!', `A rider is on the way to pickup — ${riderName} accepted your order ${accepted.displayCode}.${phone}`);
     pushNotify(current.id, 'Order Accepted', `You accepted order ${accepted.displayCode}. Head to the pickup point.`);
+    fireBrowserNotification('Rider Assigned', `${riderName} accepted order ${accepted.displayCode} — on the way to pickup.`);
     return true;
   },
 
@@ -341,6 +330,10 @@ export const useOrderStore = create<OrderStore>()(persist((set, get) => ({
   },
 
   updateOrderStatus: (orderId, status) => {
+    if (status === 'accepted') {
+      console.warn('[orderStore] Accept orders through the server operation.');
+      return;
+    }
     const order = get().orders.find(o => o.id === orderId);
     const now = Date.now();
     // Optimistic local update first (timestamps stamped on the same clock
