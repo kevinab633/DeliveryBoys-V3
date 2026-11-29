@@ -43,6 +43,9 @@ const { renderPage } = await import(`data:text/javascript;base64,${Buffer.from(b
 
 test('sign-in always exposes the existing rider signup flow and route alias', async () => {
   const html = renderPage('login', '/auth/login?role=customer');
+  assert.match(html, /aria-label="Email address"/);
+  assert.match(html, /type="password"/);
+  assert.doesNotMatch(html, /Email or phone number/);
   assert.match(html, /href="\/rider\/signup"/);
   assert.match(html, /Sign up as a rider/);
   assert.match(renderPage('signup', '/auth/signup?role=rider'), /href="\/auth\/login\?role=rider"/);
@@ -51,7 +54,7 @@ test('sign-in always exposes the existing rider signup flow and route alias', as
   const auth = await readFile(new URL('../src/pages/Auth.tsx', import.meta.url), 'utf8');
   const google = await readFile(new URL('../src/lib/googleSignIn.ts', import.meta.url), 'utf8');
   assert.match(google, /No account for this email\. Sign up first\./);
-  assert.ok((auth.match(/setError\(NO_ACCOUNT_MESSAGE\)/g) || []).length >= 3);
+  assert.ok((auth.match(/setError\(NO_ACCOUNT_MESSAGE\)/g) || []).length >= 2);
 });
 
 test('arbitrary role query parameters cannot select manager sign-in', () => {

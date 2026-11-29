@@ -14,12 +14,11 @@ let lookupError = null;
 let rpcFailure = null;
 const tracked = new Map();
 const api = {
-  async findByContact(email, method, role) {
-    calls.push(['lookup', email, method, role]);
+  async fetchById(id) {
+    calls.push(['fetch', id]);
     if (lookupError) throw lookupError;
-    return profiles.find(p => p.role === role && p.email?.toLowerCase() === email.toLowerCase()) ?? null;
+    return profiles.find(p => p.id === id) ?? null;
   },
-  async fetchById(id) { calls.push(['fetch', id]); return profiles.find(p => p.id === id) ?? null; },
   async update(...args) { calls.push(['update', ...args]); },
   async registerGoogleCustomer(data) {
     const row = await requestGoogleCustomerSignup(supabase, data);
@@ -39,8 +38,9 @@ const supabase = {
     calls.push(['rpc', name, parameters]);
     if (rpcFailure) return { data: null, error: rpcFailure };
     if (!session?.email_confirmed_at || session.app_metadata?.provider !== 'google') return { data: null, error: { code: '42501' } };
-    const role = name.includes('rider') ? 'rider' : 'customer';
+    const role = name === 'resolve_delivery_identity' ? parameters.p_role : name.includes('rider') ? 'rider' : 'customer';
     let profile = profiles.find(p => p.role === role && p.email?.toLowerCase() === session.email.toLowerCase());
+    if (name === 'resolve_delivery_identity') return { data: profile ? [{ profile_id: profile.id, auth_user_id: session.id, needs_onboarding: profile.onboardingComplete === false }] : [], error: null };
     if (name.startsWith('begin_google_')) {
       if (!profile && session.email.toLowerCase() === 'support.deliveryboysgh@gmail.com') return { data: null, error: { code: '42501' } };
       if (!profile) {
@@ -78,7 +78,7 @@ const bundle = await build({
     import RiderDashboard from './src/pages/RiderDashboard';
     export { useAuthStore };
     export const callback = role => finishGoogleSignIn(globalThis.__googleFlow.supabase, role,
-      (email, requested, expected) => useAuthStore.getState().loginDirect(email, requested, expected),
+      (requested, expected) => useAuthStore.getState().openVerifiedProfile(requested, expected),
       () => useAuthStore.getState().clearAppSession());
     export const renderRider = () => renderToStaticMarkup(React.createElement(MemoryRouter,
       {initialEntries: ['/rider/dashboard']}, React.createElement(RiderDashboard)));
@@ -128,7 +128,7 @@ test('Google creates one incomplete customer on the server before onboarding and
   assert.equal(profiles.length, 1);
   await useAuthStore.getState().signupGoogleCustomer({ name: ' Ada ', phone: '+233' });
   assert.equal(profiles[0].onboardingComplete, true); assert.equal(useAuthStore.getState().user.id, 'new-customer');
-  assert.deepEqual(calls.at(-1), ['rpc', 'complete_google_customer_onboarding', { p_name: ' Ada ', p_phone: '+233' }]);
+  assert.ok(calls.some(call => JSON.stringify(call) === JSON.stringify(['rpc', 'complete_google_customer_onboarding', { p_name: ' Ada ', p_phone: '+233' }])));
   assert.equal((await callback('customer')).state, 'signed-in');
   assert.equal(useAuthStore.getState().user.name, 'Ada');
 });
@@ -141,7 +141,7 @@ test('Google creates and completes a pending rider, then renders review without 
   assert.equal(useAuthStore.getState().user, null);
   await useAuthStore.getState().signupGoogleRider({ name: 'Rider', phone: '', vehicleType: 'car', vehiclePlate: 'NEW', nationalIdUrl: '', photoUrl: '' });
   assert.equal(profiles[0].onboardingComplete, true); assert.equal(useAuthStore.getState().user.status, 'pending');
-  assert.deepEqual(calls.at(-1), ['rpc', 'complete_google_rider_onboarding', { p_name: 'Rider', p_phone: null, p_vehicle_type: 'car', p_vehicle_plate: 'NEW', p_national_id_url: null, p_photo_url: null }]);
+  assert.ok(calls.some(call => JSON.stringify(call) === JSON.stringify(['rpc', 'complete_google_rider_onboarding', { p_name: 'Rider', p_phone: null, p_vehicle_type: 'car', p_vehicle_plate: 'NEW', p_national_id_url: null, p_photo_url: null }])));
   const html = renderRider();
   assert.match(html, /Application under review/); assert.match(html, /Awaiting approval/); assert.doesNotMatch(html, />Go Online</);
 });
@@ -151,7 +151,7 @@ test('Google with an existing customer opens that exact server-selected customer
   assert.equal((await callback('customer')).state, 'signed-in');
   assert.equal(session.email, 'ada@example.test'); assert.equal(useAuthStore.getState().user.id, 'customer');
   assert.equal(profiles.length, 1);
-  assert.deepEqual(calls, [['getUser'], ['rpc', 'begin_google_customer_onboarding', {}], ['lookup', 'ada@example.test', 'email', 'customer'], ['fetch', 'customer']]);
+  assert.deepEqual(calls, [['getUser'], ['rpc', 'begin_google_customer_onboarding', {}], ['getUser'], ['rpc', 'resolve_delivery_identity', { p_role: 'customer' }], ['getUser'], ['fetch', 'customer'], ['getUser']]);
 });
 
 test('Google with an existing pending rider keeps its session and shows the review dashboard', async () => {
@@ -211,8 +211,9 @@ test('Google completion sends no role, email, id, or approval fields and verifie
   await assert.rejects(requestGoogleCustomerSignup(client, { name: 'Ada' }), /could not be confirmed/);
   const auth = await readFile(new URL('../src/pages/Auth.tsx', import.meta.url), 'utf8');
   const preview = await readFile(new URL('../src/pages/VerifiedAuth.tsx', import.meta.url), 'utf8');
-  assert.match(auth, /finishGoogleSignIn\(supabase, requestedRole, loginDirect, clearAppSession\)/);
+  assert.match(auth, /finishGoogleSignIn\(supabase, requestedRole, openVerifiedProfile, clearAppSession\)/);
   assert.match(auth, /if \(googleSignup\) await signupGoogleRider\(riderDetails\)/);
   assert.match(auth, /if \(googleSignup\) await signupGoogleCustomer\(customerDetails\)/);
-  assert.match(preview, /finishGoogleSignIn\(supabase, role, store\.loginDirect, store\.clearAppSession\)/);
+  assert.match(preview, /<LoginPage \/>/);
+  assert.match(preview, /<SignupPage \/>/);
 });

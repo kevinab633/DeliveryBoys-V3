@@ -16,7 +16,7 @@ type GoogleResult =
 export async function finishGoogleSignIn(
   client: SupabaseClient,
   role: UserRole,
-  loginExisting: (email: string, role: UserRole, expectedProfileId?: string) => Promise<boolean>,
+  openVerifiedProfile: (role: 'customer' | 'rider', expectedProfileId?: string) => Promise<boolean>,
   clearAppSession: () => void,
 ): Promise<GoogleResult> {
   clearAppSession();
@@ -24,7 +24,7 @@ export async function finishGoogleSignIn(
   try {
     const { data, error } = await client.auth.getUser();
     const user = data.user;
-    if (error || !user?.email || !user.email_confirmed_at || user.app_metadata?.provider !== 'google') {
+    if (error || !user?.email || !user.email_confirmed_at) {
       throw new Error('Google sign-in did not complete. Please try again.');
     }
 
@@ -53,7 +53,7 @@ export async function finishGoogleSignIn(
     }
     // Re-read the exact profile the server selected; never substitute another
     // duplicate, a cached row, or a profile for a different role.
-    if (!await loginExisting(user.email, role, profile.profile_id)) {
+    if (!await openVerifiedProfile(role, profile.profile_id)) {
       throw new Error('Your account profile could not be confirmed. Please try again.');
     }
     keepSession = true;

@@ -1,6 +1,5 @@
 import supabase from './supabase';
 import { User, RiderProfile, RiderStatus, RiderAvailability, VehicleType } from './types';
-import { findContactRow } from './contactLookup';
 import { requestCustomerSignup, requestRiderSignup, requestGoogleCustomerSignup, requestGoogleRiderSignup } from './directSignup';
 import { submitRiderVerification, type VerificationFiles } from './riderVerification';
 
@@ -115,18 +114,12 @@ export const usersApi = {
     }
   },
 
-  /** Existing accounts only. Errors are distinct from a genuine no-match. */
-  async findByContact(contact: string, method: 'email' | 'phone', role: string): Promise<User | RiderProfile | null> {
-    const row = await findContactRow(supabase, contact, method, role);
-    return row ? rowToUser(row) : null;
-  },
-
   /** Never substitute a client-created row when the server RPC is unavailable. */
-  async registerCustomer(data: { name: string; email?: string; phone?: string }): Promise<User> {
+  async registerCustomer(data: { name: string; email: string; phone?: string }): Promise<User> {
     return rowToUser(await requestCustomerSignup(supabase, data)) as User;
   },
 
-  async registerRider(data: { name: string; email?: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }): Promise<RiderProfile> {
+  async registerRider(data: { name: string; email: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }): Promise<RiderProfile> {
     return rowToUser(await requestRiderSignup(supabase, data)) as RiderProfile;
   },
 

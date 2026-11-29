@@ -20,7 +20,7 @@ alter table public.users add column if not exists onboarding_completed boolean n
 alter table public.users add column if not exists selfie_url text;
 comment on column public.users.selfie_url is 'Compatibility column; new verification selfies are stored in private server-side records, not this public row.';
 
-create table if not exists deliveryboys_rider_guard.google_onboarding (
+create table if not exists deliveryboys_rider_guard.profile_bindings (
   app_user_id text primary key references public.users(id) on delete cascade,
   auth_user_id uuid not null references auth.users(id) on delete cascade,
   app_role text not null check (app_role in ('customer', 'rider')),
@@ -36,9 +36,9 @@ create table if not exists deliveryboys_rider_guard.transition_context (
   action text not null check (action in ('step2_application', 'google_onboarding', 'verification_submission')),
   primary key (transaction_id, backend_pid, auth_user_id, app_user_id, action)
 );
-alter table deliveryboys_rider_guard.google_onboarding enable row level security;
+alter table deliveryboys_rider_guard.profile_bindings enable row level security;
 alter table deliveryboys_rider_guard.transition_context enable row level security;
-revoke all on deliveryboys_rider_guard.google_onboarding from public, anon, authenticated;
+revoke all on deliveryboys_rider_guard.profile_bindings from public, anon, authenticated;
 revoke all on deliveryboys_rider_guard.transition_context from public, anon, authenticated;
 
 -- Additive, private evidence and replay history. Paths and storage ETags must
@@ -106,8 +106,64 @@ begin
 end;
 $$;
 
--- This helper is not callable by clients. The public operations below choose
--- the account type; callers never send a role, status, verification or ID.
+-- Auth methods are checked from the signed session, not account metadata.
+-- Phone numbers on public.users are contact details only. A password session
+-- is rejected if Auth has a linked phone/phone identity, because generic AMR
+-- does not say whether the email or phone was used as the identifier.
+-- Generic OAuth AMR cannot prove its provider after an identity is unlinked;
+-- the deployment gate in docs/signin-rider-review.md still applies.
+create or replace function deliveryboys_rider_guard.has_verified_email()
+returns boolean language sql stable set search_path = pg_catalog as $$
+  select auth.uid() is not null and exists(select 1 from auth.users a
+    where a.id = auth.uid() and a.email_confirmed_at is not null and nullif(trim(a.email), '') is not null);
+$$;
+create or replace function deliveryboys_rider_guard.has_password_session()
+returns boolean language sql stable set search_path = pg_catalog as $$
+  select deliveryboys_rider_guard.has_verified_email()
+    and coalesce(auth.jwt()->'amr' @> '[{"method":"password"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"otp"}]'::jsonb, false)
+    and exists(select 1 from auth.users a where a.id = auth.uid() and nullif(trim(a.phone), '') is null)
+    and not exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'phone');
+$$;
+create or replace function deliveryboys_rider_guard.has_google_session()
+returns boolean language sql stable set search_path = pg_catalog as $$
+  select deliveryboys_rider_guard.has_verified_email()
+    and coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"otp"}]'::jsonb, false)
+    and exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'google')
+    and not exists(select 1 from auth.identities i where i.user_id = auth.uid()
+      and (i.provider is null or i.provider not in ('google', 'email', 'phone')));
+$$;
+create or replace function deliveryboys_rider_guard.has_delivery_session()
+returns boolean language sql stable set search_path = pg_catalog as $$
+  select deliveryboys_rider_guard.has_password_session() or deliveryboys_rider_guard.has_google_session();
+$$;
+-- PKCE confirmation/recovery links are used only to set a password, never to
+-- open a delivery or manager session. If an Auth account is created in a race,
+-- Supabase can return a magiclink AMR rather than signup; that still permits
+-- setup only. Verify deployed Auth's AMR values and link-only templates.
+create or replace function deliveryboys_rider_guard.has_password_setup_session()
+returns boolean language sql stable set search_path = pg_catalog as $$
+  select deliveryboys_rider_guard.has_verified_email() and (
+    coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
+    or coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
+    or coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false));
+$$;
+revoke all on function deliveryboys_rider_guard.has_verified_email() from public, anon, authenticated;
+revoke all on function deliveryboys_rider_guard.has_password_session() from public, anon, authenticated;
+revoke all on function deliveryboys_rider_guard.has_google_session() from public, anon, authenticated;
+revoke all on function deliveryboys_rider_guard.has_delivery_session() from public, anon, authenticated;
+revoke all on function deliveryboys_rider_guard.has_password_setup_session() from public, anon, authenticated;
+
+-- This helper is not callable by clients. The fixed-role public wrappers accept
+-- a profile only after a confirmed email/password Auth session. Phone is
+-- optional contact data and is neither a signup identifier nor a duplicate key.
 create or replace function deliveryboys_rider_guard.register_profile(
   p_kind text, p_name text, p_email text, p_phone text,
   p_vehicle_type text, p_vehicle_plate text, p_national_id_url text,
@@ -117,6 +173,7 @@ language plpgsql set search_path = pg_catalog as $$
 declare
   v_name text := nullif(trim(p_name), '');
   v_email text := nullif(lower(trim(p_email)), '');
+  v_auth_email text;
   v_phone text := nullif(trim(p_phone), '');
   v_row public.users%rowtype;
 begin
@@ -126,53 +183,58 @@ begin
   if v_name is null or length(v_name) > 120 then
     raise exception 'Valid name required' using errcode = '22023';
   end if;
-  if v_email is null and v_phone is null then
-    raise exception 'Email or phone required' using errcode = '22023';
-  end if;
-  if v_email is not null and (length(v_email) > 320 or strpos(v_email, '@') < 2 or right(v_email, 1) = '@') then
+  if v_email is null or length(v_email) > 320 or strpos(v_email, '@') < 2 or right(v_email, 1) = '@' then
     raise exception 'Valid email required' using errcode = '22023';
   end if;
   if length(coalesce(v_phone, '')) > 40 then raise exception 'Invalid phone' using errcode = '22023'; end if;
   if v_email = 'support.deliveryboysgh@gmail.com' then
     raise exception 'Manager email cannot be registered here' using errcode = '42501';
   end if;
+  if not deliveryboys_rider_guard.has_password_session() then
+    raise exception 'Verified email and password sign-in required' using errcode = '42501';
+  end if;
+  select lower(trim(a.email)) into v_auth_email from auth.users a where a.id = auth.uid();
+  if v_auth_email is distinct from v_email then
+    raise exception 'Email must match the verified sign-in' using errcode = '42501';
+  end if;
   if p_kind = 'rider' and (p_vehicle_type is null or p_vehicle_type not in ('motorcycle', 'car', 'van', 'truck')
-      or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40
-      or length(coalesce(p_national_id_url, '')) > 2048 or length(coalesce(p_photo_url, '')) > 2048) then
-    raise exception 'Valid vehicle and verification details required' using errcode = '22023';
+      or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40) then
+    raise exception 'Valid vehicle details required' using errcode = '22023';
+  end if;
+  -- Compatibility parameters are retained, but new proof and photos must go
+  -- through the separate private verification submission, not public URLs.
+  if nullif(trim(p_national_id_url), '') is not null or nullif(trim(p_photo_url), '') is not null then
+    raise exception 'Submit verification images through the private operation' using errcode = '22023';
   end if;
 
-  -- Serialize same-role registration checks without altering legacy duplicates.
-  if v_email is not null then
-    perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
-  end if;
-  if v_phone is not null then
-    perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':phone:' || v_phone, 0));
-  end if;
-  if exists(select 1 from public.users u where u.role = p_kind and
-      ((v_email is not null and lower(trim(u.email)) = v_email) or
-       (v_phone is not null and trim(u.phone) = v_phone))) then
-    raise exception 'Account already exists for this contact and role' using errcode = '23505';
+  -- Serialize by Auth identity and by same-role email; do not modify historical
+  -- duplicates or use an optional phone to decide account identity.
+  perform pg_advisory_xact_lock(hashtextextended('binding:' || auth.uid()::text || ':' || p_kind, 0));
+  perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
+  if exists(select 1 from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email)
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.auth_user_id = auth.uid() and b.app_role = p_kind)
+     or exists(select 1 from public.users u where u.auth_user_id = auth.uid() and u.role = p_kind) then
+    raise exception 'Account already exists for this email and role' using errcode = '23505';
   end if;
 
   if p_kind = 'customer' then
     insert into public.users(id, role, name, email, phone, verified)
-      values(gen_random_uuid()::text, 'customer', v_name, v_email, v_phone, false)
+      values(gen_random_uuid()::text, 'customer', v_name, v_email, v_phone, true)
       returning * into v_row;
   else
     insert into public.users(id, role, name, email, phone, verified, vehicle_type,
       vehicle_plate, status, availability, total_deliveries, rating, earnings, national_id_url, photo_url)
-      values(gen_random_uuid()::text, 'rider', v_name, v_email, v_phone, false, p_vehicle_type,
-        trim(p_vehicle_plate), 'pending', 'offline', 0, 0, 0, nullif(p_national_id_url, ''), nullif(p_photo_url, ''))
+      values(gen_random_uuid()::text, 'rider', v_name, v_email, v_phone, true, p_vehicle_type,
+        trim(p_vehicle_plate), 'pending', 'offline', 0, 0, 0, null, null)
       returning * into v_row;
   end if;
+  insert into deliveryboys_rider_guard.profile_bindings(app_user_id, auth_user_id, app_role, completed_at)
+    values(v_row.id, auth.uid(), p_kind, clock_timestamp());
   return next v_row;
 end;
 $$;
 revoke all on function deliveryboys_rider_guard.register_profile(text,text,text,text,text,text,text,text) from public, anon, authenticated;
 
--- The direct operations preserve the current email/phone form. They do not
--- establish contact ownership and therefore remain an abuse risk until step 3.
 create or replace function public.register_direct_customer(p_name text, p_email text, p_phone text)
 returns setof public.users language sql security definer set search_path = pg_catalog as $$
   select * from deliveryboys_rider_guard.register_profile('customer', p_name, p_email, p_phone, null, null, null, null);
@@ -185,8 +247,139 @@ returns setof public.users language sql security definer set search_path = pg_ca
 $$;
 revoke all on function public.register_direct_customer(text,text,text) from public, anon, authenticated;
 revoke all on function public.register_direct_rider(text,text,text,text,text,text,text) from public, anon, authenticated;
-grant execute on function public.register_direct_customer(text,text,text) to anon, authenticated;
-grant execute on function public.register_direct_rider(text,text,text,text,text,text,text) to anon, authenticated;
+grant execute on function public.register_direct_customer(text,text,text) to authenticated;
+grant execute on function public.register_direct_rider(text,text,text,text,text,text,text) to authenticated;
+
+-- The completion form must not mistake a confirmation/recovery/Google session
+-- for the password session required by register_profile. Return only the
+-- current verified Auth identity; the registration RPC validates again.
+create or replace function public.password_registration_identity()
+returns table(auth_user_id uuid, email text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select a.id, lower(trim(a.email)) from auth.users a
+    where a.id = auth.uid() and deliveryboys_rider_guard.has_password_session();
+$$;
+revoke all on function public.password_registration_identity() from public, anon, authenticated;
+grant execute on function public.password_registration_identity() to authenticated;
+
+-- Resolve and bind exactly one existing same-role email profile to the current
+-- verified Auth ID. Initial matching of a legacy profile remains weak while
+-- public.users email is publicly mutable; do not deploy before identity/RLS
+-- review. A bound profile cannot be transferred by changing its public email.
+create or replace function deliveryboys_rider_guard.resolve_existing_profile(p_kind text)
+returns table(profile_id text, needs_onboarding boolean)
+language plpgsql set search_path = pg_catalog as $$
+declare
+  v_email text;
+  v_count bigint;
+  v_row public.users%rowtype;
+  v_binding deliveryboys_rider_guard.profile_bindings%rowtype;
+begin
+  if p_kind is null or p_kind not in ('customer', 'rider') then
+    raise exception 'Unsupported profile role' using errcode = '22023';
+  end if;
+  if not deliveryboys_rider_guard.has_delivery_session() then
+    raise exception 'Verified email/password or Google sign-in required' using errcode = '42501';
+  end if;
+  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
+  perform pg_advisory_xact_lock(hashtextextended('binding:' || auth.uid()::text || ':' || p_kind, 0));
+  perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
+  select count(*) into v_count from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email;
+  if v_count > 1 then raise exception 'Account needs review' using errcode = '42501'; end if;
+  if v_count = 0 then return; end if;
+  select u.* into v_row from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email for update;
+  select b.* into v_binding from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_row.id for update;
+  if (v_row.auth_user_id is not null and v_row.auth_user_id is distinct from auth.uid())
+     or (v_binding.app_user_id is not null and (v_binding.auth_user_id is distinct from auth.uid() or v_binding.app_role <> p_kind))
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
+       where b.auth_user_id = auth.uid() and b.app_role = p_kind and b.app_user_id <> v_row.id)
+     or exists(select 1 from public.users u where u.auth_user_id = auth.uid() and u.role = p_kind and u.id <> v_row.id)
+     or exists(select 1 from deliveryboys_rider_guard.verification_current c
+       where c.app_user_id = v_row.id and c.auth_user_id <> auth.uid()) then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
+  if not v_row.onboarding_completed then
+    if v_binding.app_user_id is null or v_binding.completed_at is not null then
+      raise exception 'Account onboarding needs review' using errcode = '42501';
+    end if;
+  elsif v_binding.app_user_id is null then
+    insert into deliveryboys_rider_guard.profile_bindings(app_user_id, auth_user_id, app_role, completed_at)
+      values(v_row.id, auth.uid(), p_kind, clock_timestamp());
+  elsif v_binding.completed_at is null then
+    raise exception 'Account onboarding needs review' using errcode = '42501';
+  end if;
+  return query select v_row.id, not v_row.onboarding_completed;
+end;
+$$;
+revoke all on function deliveryboys_rider_guard.resolve_existing_profile(text) from public, anon, authenticated;
+create or replace function public.resolve_delivery_identity(p_role text)
+returns table(profile_id text, auth_user_id uuid, needs_onboarding boolean)
+language sql security definer set search_path = pg_catalog as $$
+  select r.profile_id, auth.uid(), r.needs_onboarding from deliveryboys_rider_guard.resolve_existing_profile(p_role) r;
+$$;
+revoke all on function public.resolve_delivery_identity(text) from public, anon, authenticated;
+grant execute on function public.resolve_delivery_identity(text) to authenticated;
+
+-- A profile with no Auth account needs signup confirmation; an existing Auth
+-- account needs recovery. The response reveals Auth-account existence for an
+-- already public profile email: rate limiting/abuse protection is a release
+-- gate. The support address and ambiguous/conflicting bindings fail closed.
+create or replace function public.password_setup_action(p_role text, p_email text)
+returns text language plpgsql security definer set search_path = pg_catalog as $$
+declare
+  v_email text := nullif(lower(trim(p_email)), '');
+  v_count bigint;
+  v_auth_id uuid;
+  v_row public.users%rowtype;
+begin
+  if p_role is null or p_role not in ('customer','rider') or v_email is null
+     or length(v_email) > 320 or strpos(v_email, '@') < 2 or right(v_email, 1) = '@'
+     or v_email = 'support.deliveryboysgh@gmail.com' then return 'unavailable'; end if;
+  select count(*) into v_count from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
+  if v_count <> 1 then return 'unavailable'; end if;
+  select u.* into v_row from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
+  if not v_row.onboarding_completed then return 'unavailable'; end if;
+  select count(*), min(a.id::text)::uuid into v_count, v_auth_id from auth.users a where lower(trim(a.email)) = v_email;
+  if v_count > 1 then return 'unavailable'; end if;
+  if (v_row.auth_user_id is not null and v_row.auth_user_id is distinct from v_auth_id)
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
+       where b.app_user_id = v_row.id and (b.auth_user_id is distinct from v_auth_id or b.app_role <> p_role))
+     or exists(select 1 from deliveryboys_rider_guard.verification_current c
+       where c.app_user_id = v_row.id and c.auth_user_id is distinct from v_auth_id) then
+    return 'unavailable';
+  end if;
+  if v_auth_id is null then return 'signup'; end if;
+  return 'recovery';
+end;
+$$;
+create or replace function public.signup_confirmation_identity()
+returns table(auth_user_id uuid, email text)
+language sql stable security definer set search_path = pg_catalog as $$
+  select a.id, lower(trim(a.email)) from auth.users a
+    where a.id = auth.uid() and a.email_confirmed_at is not null
+      and coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false);
+$$;
+create or replace function public.password_setup_identity(p_role text)
+returns table(auth_user_id uuid, email text)
+language plpgsql stable security definer set search_path = pg_catalog as $$
+declare v_email text;
+begin
+  if not deliveryboys_rider_guard.has_password_setup_session() then
+    raise exception 'Use the email confirmation or recovery link to set a password' using errcode = '42501';
+  end if;
+  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
+  if public.password_setup_action(p_role, v_email) <> 'recovery' then
+    raise exception 'This profile needs review before password setup' using errcode = '42501';
+  end if;
+  return query select auth.uid(), v_email;
+end;
+$$;
+revoke all on function public.password_setup_action(text,text) from public, anon, authenticated;
+revoke all on function public.signup_confirmation_identity() from public, anon, authenticated;
+revoke all on function public.password_setup_identity(text) from public, anon, authenticated;
+grant execute on function public.password_setup_action(text,text) to anon, authenticated;
+grant execute on function public.signup_confirmation_identity() to authenticated;
+grant execute on function public.password_setup_identity(text) to authenticated;
 
 -- Google onboarding begins only after a verified OAuth identity exists. The
 -- public wrappers choose the account type and never accept an email or ID.
@@ -194,15 +387,13 @@ create or replace function deliveryboys_rider_guard.google_email()
 returns text language plpgsql set search_path = pg_catalog as $$
 declare v_email text;
 begin
-  if auth.uid() is null
-     or not coalesce(auth.jwt()->'app_metadata'->>'provider' = 'google', false)
-     or not coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
-     or not exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'google') then
+  if not deliveryboys_rider_guard.has_google_session() then
+    if auth.uid() is not null and not deliveryboys_rider_guard.has_verified_email() then
+      raise exception 'Verified Google email required' using errcode = '42501';
+    end if;
     raise exception 'Verified Google sign-in required' using errcode = '42501';
   end if;
-  select nullif(lower(trim(a.email)), '') into v_email from auth.users a
-    where a.id = auth.uid() and a.email_confirmed_at is not null;
-  if v_email is null then raise exception 'Verified Google email required' using errcode = '42501'; end if;
+  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
   return v_email;
 end;
 $$;
@@ -215,46 +406,14 @@ declare
   v_email text := deliveryboys_rider_guard.google_email();
   v_row public.users%rowtype;
   v_name text;
-  v_tracking deliveryboys_rider_guard.google_onboarding%rowtype;
+  v_existing record;
 begin
   if p_kind is null or p_kind not in ('customer', 'rider') then
     raise exception 'Unsupported registration operation' using errcode = '22023';
   end if;
-  perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
-  select * into v_row from public.users u where u.role = p_kind and lower(u.email) = v_email
-    order by u.created_at asc nulls last, u.id asc limit 1 for update;
+  select r.* into v_existing from deliveryboys_rider_guard.resolve_existing_profile(p_kind) r;
   if found then
-    if v_row.auth_user_id is not null and v_row.auth_user_id is distinct from auth.uid() then
-      raise exception 'Account needs review' using errcode = '42501';
-    end if;
-    if not v_row.onboarding_completed then
-      select * into v_tracking from deliveryboys_rider_guard.google_onboarding g
-        where g.app_user_id = v_row.id and g.auth_user_id = auth.uid() and g.app_role = p_kind;
-      if not found or v_tracking.completed_at is not null then
-        raise exception 'Account onboarding needs review' using errcode = '42501';
-      end if;
-    end if;
-    -- Existing Google riders also need a durable server-side binding before
-    -- accessing private verification. This first match still relies on the
-    -- mutable legacy email and therefore needs the step-3 identity review.
-    if p_kind = 'rider' then
-      select * into v_tracking from deliveryboys_rider_guard.google_onboarding g
-        where g.app_user_id = v_row.id for update;
-      if found and (v_tracking.auth_user_id <> auth.uid() or v_tracking.app_role <> 'rider') then
-        raise exception 'Account needs review' using errcode = '42501';
-      end if;
-      if exists(select 1 from deliveryboys_rider_guard.google_onboarding g
-        where g.auth_user_id = auth.uid() and g.app_role = 'rider' and g.app_user_id <> v_row.id)
-        or exists(select 1 from deliveryboys_rider_guard.verification_current c
-          where c.app_user_id = v_row.id and c.auth_user_id <> auth.uid()) then
-        raise exception 'Account needs review' using errcode = '42501';
-      end if;
-      if v_row.onboarding_completed and v_tracking.app_user_id is null then
-        insert into deliveryboys_rider_guard.google_onboarding(app_user_id, auth_user_id, app_role, completed_at)
-          values(v_row.id, auth.uid(), 'rider', clock_timestamp());
-      end if;
-    end if;
-    return query select v_row.id, not v_row.onboarding_completed;
+    return query select v_existing.profile_id::text, v_existing.needs_onboarding::boolean;
     return;
   end if;
   if v_email = 'support.deliveryboysgh@gmail.com' then
@@ -270,7 +429,7 @@ begin
     insert into public.users(id, role, name, email, verified, status, availability, onboarding_completed)
       values(gen_random_uuid()::text, 'rider', v_name, v_email, true, 'pending', 'offline', false) returning * into v_row;
   end if;
-  insert into deliveryboys_rider_guard.google_onboarding(app_user_id, auth_user_id, app_role)
+  insert into deliveryboys_rider_guard.profile_bindings(app_user_id, auth_user_id, app_role)
     values(v_row.id, auth.uid(), p_kind);
   return query select v_row.id, true;
 end;
@@ -294,32 +453,29 @@ begin
     raise exception 'Valid name and phone required' using errcode = '22023';
   end if;
   if p_kind = 'rider' and (p_vehicle_type is null or p_vehicle_type not in ('motorcycle', 'car', 'van', 'truck')
-      or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40
-      or length(coalesce(p_national_id_url, '')) > 2048 or length(coalesce(p_photo_url, '')) > 2048) then
-    raise exception 'Valid vehicle and verification details required' using errcode = '22023';
+      or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40) then
+    raise exception 'Valid vehicle details required' using errcode = '22023';
   end if;
-  select u.* into v_row from public.users u join deliveryboys_rider_guard.google_onboarding g on g.app_user_id = u.id
+  if nullif(trim(p_national_id_url), '') is not null or nullif(trim(p_photo_url), '') is not null then
+    raise exception 'Submit verification images through the private operation' using errcode = '22023';
+  end if;
+  select u.* into v_row from public.users u join deliveryboys_rider_guard.profile_bindings g on g.app_user_id = u.id
     where g.auth_user_id = auth.uid() and g.app_role = p_kind and u.role = p_kind and lower(u.email) = v_email
     for update of u;
   if not found then raise exception 'Matching Google onboarding required' using errcode = '42501'; end if;
-  if v_phone is not null then
-    perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':phone:' || v_phone, 0));
-    if exists(select 1 from public.users u where u.id <> v_row.id and u.role = p_kind and trim(u.phone) = v_phone) then
-      raise exception 'Account already exists for this phone and role' using errcode = '23505';
-    end if;
+  if exists(select 1 from public.users u where u.id <> v_row.id and u.role = p_kind and lower(trim(u.email)) = v_email) then
+    raise exception 'Account needs review' using errcode = '42501';
   end if;
   insert into deliveryboys_rider_guard.transition_context(transaction_id, backend_pid, auth_user_id, app_user_id, action)
     values(txid_current(), pg_backend_pid(), auth.uid(), v_row.id, 'google_onboarding') on conflict do nothing;
   update public.users u set name = v_name, phone = v_phone,
     vehicle_type = case when p_kind = 'rider' then p_vehicle_type else u.vehicle_type end,
     vehicle_plate = case when p_kind = 'rider' then trim(p_vehicle_plate) else u.vehicle_plate end,
-    national_id_url = case when p_kind = 'rider' then nullif(p_national_id_url, '') else u.national_id_url end,
-    photo_url = case when p_kind = 'rider' then nullif(p_photo_url, '') else u.photo_url end,
     onboarding_completed = true, updated_at = clock_timestamp()
     where u.id = v_row.id returning * into v_row;
   delete from deliveryboys_rider_guard.transition_context c where c.transaction_id = txid_current()
     and c.backend_pid = pg_backend_pid() and c.auth_user_id = auth.uid() and c.app_user_id = v_row.id and c.action = 'google_onboarding';
-  update deliveryboys_rider_guard.google_onboarding g set completed_at = coalesce(g.completed_at, clock_timestamp())
+  update deliveryboys_rider_guard.profile_bindings g set completed_at = coalesce(g.completed_at, clock_timestamp())
     where g.app_user_id = v_row.id and g.auth_user_id = auth.uid();
   return next v_row;
 end;
@@ -357,21 +513,33 @@ grant execute on function public.complete_google_rider_onboarding(text,text,text
 -- it is not a client-settable flag and can never approve a rider.
 create or replace function public.submit_step2_rider_application(p_vehicle_type text, p_vehicle_plate text)
 returns text language plpgsql security definer set search_path = pg_catalog as $$
-declare v_id text; v_role text; v_status text; v_complete boolean;
+declare v_id text; v_role text; v_status text; v_complete boolean; v_profile_email text; v_email text;
 begin
-  if auth.uid() is null or not exists (
-    select 1 from auth.users a where a.id = auth.uid() and a.email_confirmed_at is not null
-  ) then raise exception 'Verified sign-in required' using errcode = '42501'; end if;
+  if not deliveryboys_rider_guard.has_delivery_session() then
+    raise exception 'Verified sign-in required' using errcode = '42501'; end if;
   if p_vehicle_type is null or p_vehicle_type not in ('motorcycle','car','van','truck')
     or p_vehicle_plate is null or length(trim(p_vehicle_plate)) not between 1 and 40 then
     raise exception 'Valid vehicle details required' using errcode = '22023';
   end if;
-  select u.id, u.role, u.status, u.onboarding_completed into v_id, v_role, v_status, v_complete
+  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
+  perform pg_advisory_xact_lock(hashtextextended('binding:' || auth.uid()::text || ':rider', 0));
+  perform pg_advisory_xact_lock(hashtextextended('signup:rider:email:' || v_email, 0));
+  select u.id, u.role, u.status, u.onboarding_completed, lower(trim(u.email))
+    into v_id, v_role, v_status, v_complete, v_profile_email
     from public.users u where u.auth_user_id = auth.uid() for update;
   if not found then raise exception 'Linked profile required' using errcode = '42501'; end if;
   if not v_complete then raise exception 'Complete onboarding first' using errcode = '42501'; end if;
   if v_role <> 'customer' and not (v_role = 'rider' and v_status = 'pending') then
     raise exception 'This account cannot submit a rider application' using errcode = '42501';
+  end if;
+  if v_profile_email is distinct from v_email
+     or exists(select 1 from public.users u where u.id <> v_id and u.role = 'rider' and lower(trim(u.email)) = v_email)
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_id
+       and (b.auth_user_id <> auth.uid() or b.app_role <> v_role or b.completed_at is null))
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.auth_user_id = auth.uid()
+       and b.app_role = 'rider' and b.app_user_id <> v_id)
+     or exists(select 1 from deliveryboys_rider_guard.verification_current c where c.app_user_id = v_id and c.auth_user_id <> auth.uid()) then
+    raise exception 'Account needs review' using errcode = '42501';
   end if;
   insert into deliveryboys_rider_guard.transition_context(transaction_id, backend_pid, auth_user_id, app_user_id, action)
     values(txid_current(), pg_backend_pid(), auth.uid(), v_id, 'step2_application') on conflict do nothing;
@@ -379,46 +547,31 @@ begin
     vehicle_plate = trim(p_vehicle_plate) where u.id = v_id and u.auth_user_id = auth.uid();
   delete from deliveryboys_rider_guard.transition_context c where c.transaction_id = txid_current()
     and c.backend_pid = pg_backend_pid() and c.auth_user_id = auth.uid() and c.app_user_id = v_id and c.action = 'step2_application';
+  -- Keep the private role binding in sync with the validated transition so the
+  -- linked rider can sign in again; never overwrite a conflicting binding.
+  insert into deliveryboys_rider_guard.profile_bindings(app_user_id, auth_user_id, app_role, completed_at)
+    values(v_id, auth.uid(), 'rider', clock_timestamp())
+    on conflict (app_user_id) do update set app_role = 'rider';
   return 'pending';
 end;
 $$;
 revoke all on function public.submit_step2_rider_application(text,text) from public, anon;
 grant execute on function public.submit_step2_rider_application(text,text) to authenticated;
 
--- Verified callers must already be linked by step 1 or by this migration's
--- private Google onboarding record. The latter's initial legacy-email match is
--- not strong identity proof while public.users emails remain writable.
-create or replace function deliveryboys_rider_guard.has_verified_email()
-returns boolean language sql stable set search_path = pg_catalog as $$
-  select auth.uid() is not null and exists(select 1 from auth.users a
-    where a.id = auth.uid() and a.email_confirmed_at is not null and nullif(trim(a.email), '') is not null);
-$$;
--- Account provider metadata describes linked identities, not necessarily the
--- method used by this session. Check the signed AMR and the confirmed Auth
--- email instead. Supabase's generic OAuth AMR does not name the provider: fail
--- closed while any other OAuth/SSO identity is linked to the support account.
--- An old OAuth token issued before an identity was unlinked remains a rollout
--- limitation; see the handoff. Password AMR proves the account's password, not
--- whether the login identifier was its email or a linked phone number.
+-- Rider and manager operations also require an allowed delivery session.
+-- Password-setup links cannot be used as app, manager, verification or order sessions.
 create or replace function deliveryboys_rider_guard.verified_manager()
 returns boolean language sql stable set search_path = pg_catalog as $$
-  select deliveryboys_rider_guard.has_verified_email()
+  select deliveryboys_rider_guard.has_delivery_session()
     and exists(select 1 from auth.users a where a.id = auth.uid()
-      and lower(trim(a.email)) = 'support.deliveryboysgh@gmail.com')
-    and (
-      coalesce(auth.jwt()->'amr' @> '[{"method":"password"}]'::jsonb, false)
-      or (coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
-        and exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'google')
-        and not exists(select 1 from auth.identities i where i.user_id = auth.uid()
-          and (i.provider is null or i.provider not in ('google', 'email', 'phone'))))
-    );
+      and lower(trim(a.email)) = 'support.deliveryboysgh@gmail.com');
 $$;
 create or replace function deliveryboys_rider_guard.verified_rider_id()
 returns text language sql stable set search_path = pg_catalog as $$
   select u.id from public.users u
-  left join deliveryboys_rider_guard.google_onboarding g on g.app_user_id = u.id
+  left join deliveryboys_rider_guard.profile_bindings g on g.app_user_id = u.id
   left join deliveryboys_rider_guard.verification_current c on c.app_user_id = u.id
-  where deliveryboys_rider_guard.has_verified_email() and u.role = 'rider' and u.onboarding_completed
+  where deliveryboys_rider_guard.has_delivery_session() and u.role = 'rider' and u.onboarding_completed
     and coalesce(u.status, 'pending') in ('pending', 'rejected', 'approved', 'suspended')
     and (u.auth_user_id = auth.uid() or (g.auth_user_id = auth.uid() and g.app_role = 'rider' and g.completed_at is not null))
     and (u.auth_user_id is null or u.auth_user_id = auth.uid())
@@ -453,7 +606,7 @@ returns boolean language sql stable security definer set search_path = pg_catalo
 $$;
 create or replace function public.rider_verification_can_read(p_name text, p_owner_id text)
 returns boolean language sql stable security definer set search_path = pg_catalog as $$
-  select coalesce(deliveryboys_rider_guard.has_verified_email() and (
+  select coalesce(deliveryboys_rider_guard.has_delivery_session() and (
     (p_owner_id = auth.uid()::text and split_part(p_name, '/', 1) = auth.uid()::text)
     or (deliveryboys_rider_guard.verified_manager() and exists(
       select 1 from deliveryboys_rider_guard.verification_current c
@@ -521,7 +674,7 @@ create or replace function public.rider_verification_documents(p_rider_id text)
 returns table(national_id_path text, selfie_path text)
 language plpgsql stable security definer set search_path = pg_catalog as $$
 begin
-  if not deliveryboys_rider_guard.has_verified_email() or not coalesce((
+  if not deliveryboys_rider_guard.has_delivery_session() or not coalesce((
       deliveryboys_rider_guard.verified_manager()
       or deliveryboys_rider_guard.verified_rider_id() = p_rider_id
       or exists(select 1 from deliveryboys_rider_guard.verification_current c
@@ -842,21 +995,15 @@ for each row execute function deliveryboys_rider_guard.guard_user_fields();
 create or replace function public.accept_delivery_order(p_order_id uuid)
 returns public.orders language plpgsql security definer set search_path = pg_catalog as $$
 declare
-  v_email text;
+  v_rider_id text;
   v_rider public.users%rowtype;
   v_order public.orders%rowtype;
   v_accepted bigint;
 begin
-  if auth.uid() is null then raise exception 'Verified sign-in required to accept orders' using errcode = '42501'; end if;
-  select nullif(lower(trim(a.email)), '') into v_email from auth.users a
-    where a.id = auth.uid() and a.email_confirmed_at is not null;
-  if v_email is null then raise exception 'Verified sign-in required to accept orders' using errcode = '42501'; end if;
-  select * into v_rider from public.users u
-    where u.role = 'rider' and lower(u.email) = v_email
-    order by u.created_at asc nulls last, u.id asc limit 1 for update;
-  if not found or (v_rider.auth_user_id is not null and v_rider.auth_user_id is distinct from auth.uid()) then
-    raise exception 'Matching rider account required' using errcode = '42501';
-  end if;
+  v_rider_id := deliveryboys_rider_guard.verified_rider_id();
+  if v_rider_id is null then raise exception 'Verified sign-in and matching rider account required to accept orders' using errcode = '42501'; end if;
+  select * into v_rider from public.users u where u.id = v_rider_id and u.role = 'rider' for update;
+  if not found then raise exception 'Matching rider account required' using errcode = '42501'; end if;
   if v_rider.status is distinct from 'approved' then raise exception 'Rider approval required' using errcode = '42501'; end if;
   if not v_rider.onboarding_completed then raise exception 'Complete onboarding first' using errcode = '42501'; end if;
   if v_rider.availability is distinct from 'online' then raise exception 'Rider must be online' using errcode = '42501'; end if;

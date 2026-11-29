@@ -164,8 +164,11 @@ that these function/trigger names are still the ones installed by this
 migration and that no later release depends on them. The existing users/orders
 policies, `public.is_manager()`, `auth_user_id` link guard and user/order data
 are left untouched. The additive `onboarding_completed` and `selfie_url`
-columns, private onboarding/verification tables and the private bucket and its
-objects are retained. The previous step-2 function definition is restored.
+columns, private profile bindings/verification tables and the private bucket and its
+objects are retained. The previous step-2 function definition is restored. The
+new delivery identity and password-setup RPCs are removed; retained bindings and
+newly created Auth accounts/passwords are not undone. Plan the identity recovery
+and matching client rollout separately.
 
 The rollback **quarantines** the retained bucket using a restrictive policy,
 even if some unrelated storage policy allows broad access. It retains the three
@@ -217,11 +220,13 @@ drop function if exists public.my_manager_identity();
 drop function if exists public.deliveryboys_is_verified_manager();
 drop function if exists public.rider_verification_can_upload(text,text);
 drop function if exists public.rider_verification_can_read(text,text);
-drop function if exists deliveryboys_rider_guard.verified_rider_id();
-drop function if exists deliveryboys_rider_guard.verified_manager();
-drop function if exists deliveryboys_rider_guard.has_verified_email();
 -- Keep public.rider_public_profile_photo and its private photo table for new clients.
 drop function if exists public.accept_delivery_order(uuid);
+drop function if exists public.resolve_delivery_identity(text);
+drop function if exists public.password_registration_identity();
+drop function if exists public.password_setup_identity(text);
+drop function if exists public.signup_confirmation_identity();
+drop function if exists public.password_setup_action(text,text);
 drop function if exists public.complete_google_rider_onboarding(text,text,text,text,text,text);
 drop function if exists public.complete_google_customer_onboarding(text,text);
 drop function if exists public.begin_google_rider_onboarding();
@@ -255,5 +260,13 @@ begin
   return 'pending';
 end;
 $$;
+drop function if exists deliveryboys_rider_guard.verified_rider_id();
+drop function if exists deliveryboys_rider_guard.verified_manager();
+drop function if exists deliveryboys_rider_guard.resolve_existing_profile(text);
+drop function if exists deliveryboys_rider_guard.has_delivery_session();
+drop function if exists deliveryboys_rider_guard.has_password_setup_session();
+drop function if exists deliveryboys_rider_guard.has_google_session();
+drop function if exists deliveryboys_rider_guard.has_password_session();
+drop function if exists deliveryboys_rider_guard.has_verified_email();
 commit;
 ```

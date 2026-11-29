@@ -281,12 +281,12 @@ export const useOrderStore = create<OrderStore>()(persist((set, get) => ({
     const current = useAuthStore.getState().user;
     if (!isApprovedRider(current)) throw new Error('Rider approval is required to accept rides.');
     if (current.availability !== 'online') throw new Error('Go online before accepting rides.');
-    // Do not let a stale contact-only app session accept using another user's
-    // Google session. The RPC independently verifies the Auth identity.
+    // Do not let a stale app profile accept using another person's Auth
+    // session. The RPC independently verifies the bound rider identity.
     const { data, error } = await supabase.auth.getUser();
     if (error || !data.user?.email || !data.user.email_confirmed_at || !current.email ||
         data.user.email.trim().toLowerCase() !== current.email.trim().toLowerCase()) {
-      throw new Error('Sign in with Google using your rider account email to accept rides.');
+      throw new Error('Sign in with email and password or Google using your rider account email to accept rides.');
     }
     if (useAuthStore.getState().user?.id !== current.id) throw new Error('Your session changed. Please try again.');
     const row = await requestSecureOrderAcceptance(supabase, orderId, current.id);

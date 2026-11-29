@@ -11,8 +11,30 @@ globalThis.localStorage = {
 globalThis.window = { localStorage: globalThis.localStorage };
 const calls = [];
 const api = {};
+let session, identityMode, identityOverride;
+const authUser = (email, method = 'password') => ({ id: `auth:${email}`, email, email_confirmed_at: '2026-01-01', method });
+const supabase = {
+  auth: {
+    async getUser() { calls.push(['getUser']); return { data: { user: session }, error: null }; },
+    async signOut(options) { calls.push(['signOut', options]); session = null; return { error: null }; },
+    async signInWithPassword(credentials) {
+      calls.push(['password', credentials]);
+      if (credentials.password !== 'valid-password') return { data: null, error: new Error('wrong password') };
+      session = authUser(credentials.email); return { data: { user: session }, error: null };
+    },
+  },
+  async rpc(name, params) {
+    calls.push(['rpc', name, params]);
+    if (name !== 'resolve_delivery_identity' || !session || session.method === 'link' || !['customer', 'rider'].includes(params.p_role)) {
+      return { data: null, error: { code: '42501' } };
+    }
+    if (identityMode === 'missing') return { data: [], error: null };
+    const row = identityOverride ?? { profile_id: params.p_role === 'rider' ? 'rider-1' : 'customer-1', auth_user_id: session.id, needs_onboarding: false };
+    return { data: [row], error: null };
+  },
+};
 const theme = { getState: () => ({ setTheme: value => calls.push(['theme', value]) }) };
-globalThis.__directAuthTest = { api, theme, supabase: { auth: { signOut: async () => ({ error: null }) } } };
+globalThis.__directAuthTest = { api, theme, supabase };
 const bundle = await build({
   entryPoints: ['src/stores/authStore.ts'], bundle: true, platform: 'node', format: 'esm', write: false,
   plugins: [{ name: 'auth-test-mocks', setup(builder) {
@@ -23,14 +45,13 @@ const bundle = await build({
         : 'export default globalThis.__directAuthTest.supabase;', loader: 'js' }));
   } }],
 });
-const { useAuthStore } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
+const { useAuthStore, noteAuthSessionChange } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
 const customer = (overrides = {}) => ({ id: 'customer-1', name: 'Current Name', email: 'customer@example.test', role: 'customer', createdAt: 1, verified: true, ...overrides });
 const rider = (overrides = {}) => ({ id: 'rider-1', name: 'Rider Name', email: 'rider@example.test', role: 'rider', status: 'pending', availability: 'offline', vehicleType: 'car', vehiclePlate: 'ABC', totalDeliveries: 0, rating: 0, earnings: 0, createdAt: 1, verified: true, ...overrides });
 
 beforeEach(() => {
-  calls.length = 0;
+  calls.length = 0; session = authUser('rider@example.test'); identityMode = 'present'; identityOverride = null;
   Object.assign(api, {
-    findByContact: async (...args) => { calls.push(['find', ...args]); return null; },
     fetchById: async id => { calls.push(['fetch', id]); return null; },
     fetchAll: async () => [],
     update: async (...args) => { calls.push(['update', ...args]); },
@@ -43,122 +64,85 @@ beforeEach(() => {
     updateRiderVerification: async (...args) => { calls.push(['updateRiderVerification', ...args]); return rider({ status: 'pending', availability: 'offline' }); },
     setRiderAvailability: async (...args) => { calls.push(['availability', ...args]); return null; },
   });
-  useAuthStore.setState({ user: null, allUsers: [], usersLoaded: true, otpPending: null });
+  useAuthStore.setState({ user: null, allUsers: [], usersLoaded: true });
 });
 
-test('direct sign-in never falls back to local/demo users or creates an account', async () => {
-  const demo = rider({ id: 'rider-001', status: 'approved', email: 'kwame@test.com' });
-  useAuthStore.setState({ allUsers: [demo], user: demo });
-  assert.equal(await useAuthStore.getState().loginDirect('kwame@test.com', 'rider'), false);
+test('contact-only, phone and local OTP store entry points are absent', async () => {
+  for (const name of ['loginDirect', 'login', 'verifyOTP', 'signup', 'signupRider', 'signupDirect', 'signupRiderDirect']) {
+    assert.equal(useAuthStore.getState()[name], undefined);
+  }
+  session = null;
+  await assert.rejects(useAuthStore.getState().openVerifiedProfile('rider'), /sign-in is required/);
   assert.equal(useAuthStore.getState().user, null);
-  assert.deepEqual(calls, [['find', 'kwame@test.com', 'email', 'rider']]);
-  api.findByContact = async () => { throw new Error('offline'); };
-  await assert.rejects(useAuthStore.getState().loginDirect('kwame@test.com', 'rider'), /offline/);
-  assert.equal(useAuthStore.getState().user, null);
-  assert.ok(!calls.some(c => c[0] === 'upsert' || c[0] === 'update'));
+  await assert.rejects(useAuthStore.getState().loginWithPassword('+233201234567', 'valid-password', 'rider'), /valid email/);
+  await assert.rejects(useAuthStore.getState().loginWithPassword('rider@example.test', '', 'rider'), /password/);
+  assert.ok(!calls.some(c => c[0] === 'password'));
 });
 
-test('support manager cannot become a customer without a customer row; a real row is allowed', async () => {
-  const email = 'support.deliveryboysgh@gmail.com';
-  const manager = customer({ id: 'manager', role: 'manager', email });
-  useAuthStore.setState({ allUsers: [manager, customer({ id: 'fake', email })] });
-  assert.equal(await useAuthStore.getState().loginDirect(email, 'customer'), false);
-  assert.equal(useAuthStore.getState().user, null);
-  const existing = customer({ id: 'real-customer', email, name: 'Real Customer' });
-  api.findByContact = async (contact, method, role) => role === 'customer' ? existing : manager;
-  api.fetchById = async () => existing;
-  assert.equal(await useAuthStore.getState().loginDirect(email.toUpperCase(), 'customer'), true);
-  assert.equal(useAuthStore.getState().user.id, 'real-customer');
-  assert.equal(useAuthStore.getState().user.role, 'customer');
-});
-
-test('customer sign-in refreshes and replaces the cached profile; it never upserts', async () => {
-  const stale = customer({ name: 'Old Name' });
-  const fresh = customer({ name: 'Newest Name' });
-  useAuthStore.setState({ allUsers: [stale] });
-  api.findByContact = async (...args) => { calls.push(['find', ...args]); return stale; };
-  api.fetchById = async id => { calls.push(['fetch', id]); return fresh; };
-  assert.equal(await useAuthStore.getState().loginDirect('  customer@example.test  ', 'customer'), true);
-  assert.equal(useAuthStore.getState().user.name, 'Newest Name');
-  assert.equal(useAuthStore.getState().allUsers.find(u => u.id === stale.id).name, 'Newest Name');
-  assert.deepEqual(calls, [['find', 'customer@example.test', 'email', 'customer'], ['fetch', stale.id]]);
-  api.fetchById = async () => customer({ email: 'different@example.test' });
-  assert.equal(await useAuthStore.getState().loginDirect('customer@example.test', 'customer'), false);
-  assert.equal(useAuthStore.getState().user, null);
-});
-
-test('pending rider signs in but a fresh pending/rejected status blocks online and busy', async () => {
-  const pending = rider({ availability: 'online' });
-  api.findByContact = async () => pending;
-  api.fetchById = async () => pending;
-  assert.equal(await useAuthStore.getState().loginDirect('rider@example.test', 'rider'), true);
+test('email/password sign-in verifies Auth and the exact server-selected profile', async () => {
+  api.fetchById = async id => { calls.push(['fetch', id]); return rider(); };
+  await assert.rejects(useAuthStore.getState().loginWithPassword('rider@example.test', 'bad', 'rider'), /sign-in failed/);
+  assert.equal(useAuthStore.getState().user, null); assert.equal(session, null);
+  calls.length = 0;
+  assert.equal(await useAuthStore.getState().loginWithPassword('  RIDER@example.test ', 'valid-password', 'rider'), true);
+  assert.deepEqual(calls.find(c => c[0] === 'password'), ['password', { email: 'rider@example.test', password: 'valid-password' }]);
+  assert.deepEqual(calls.find(c => c[0] === 'rpc'), ['rpc', 'resolve_delivery_identity', { p_role: 'rider' }]);
+  assert.equal(useAuthStore.getState().user.id, 'rider-1');
   assert.equal(useAuthStore.getState().user.status, 'pending');
+  assert.ok(!calls.some(c => ['upsert', 'update'].includes(c[0])));
+  identityMode = 'missing';
+  assert.equal(await useAuthStore.getState().loginWithPassword('rider@example.test', 'valid-password', 'rider'), false);
+  assert.equal(useAuthStore.getState().user, null);
+});
+
+test('verified Google and password sessions open profiles; link-only and mismatched profiles do not', async () => {
+  const pending = rider(); api.fetchById = async () => pending;
+  session = authUser('rider@example.test', 'google');
+  assert.equal(await useAuthStore.getState().openVerifiedProfile('rider', pending.id), true);
+  session = authUser('rider@example.test', 'link');
+  await assert.rejects(useAuthStore.getState().openVerifiedProfile('rider'), /needs review/);
+  assert.equal(useAuthStore.getState().user, null);
+  session = authUser('rider@example.test');
+  identityOverride = { profile_id: 'other', auth_user_id: session.id, needs_onboarding: false };
+  assert.equal(await useAuthStore.getState().openVerifiedProfile('rider', pending.id), false);
+  identityOverride = { profile_id: pending.id, auth_user_id: 'different-auth', needs_onboarding: false };
+  await assert.rejects(useAuthStore.getState().openVerifiedProfile('rider'), /could not be confirmed/);
+  assert.equal(useAuthStore.getState().user, null);
+});
+
+test('new email profiles are installed only after a server-verified profile read', async () => {
+  session = authUser('customer@example.test');
+  api.fetchById = async () => customer({ name: 'New Customer' });
+  await useAuthStore.getState().completeEmailCustomer({ name: 'New Customer', email: 'customer@example.test' });
+  assert.equal(useAuthStore.getState().user.name, 'New Customer');
+  assert.ok(calls.some(c => c[0] === 'rpc' && c[1] === 'resolve_delivery_identity'));
+  identityMode = 'missing';
+  await assert.rejects(useAuthStore.getState().completeEmailCustomer({ name: 'New Customer', email: 'customer@example.test' }), /could not be confirmed/);
+  assert.equal(useAuthStore.getState().user, null);
+});
+
+test('pending riders cannot go online; approved availability requires a fresh confirmed conditional write', async () => {
+  const pending = rider(); useAuthStore.setState({ user: pending, allUsers: [pending] });
+  api.fetchById = async () => pending;
   assert.equal(await useAuthStore.getState().setRiderAvailability('online'), false);
   assert.equal(await useAuthStore.getState().setRiderAvailability('busy'), false);
   assert.ok(!calls.some(c => c[0] === 'availability'));
-  api.fetchById = async () => rider({ status: 'rejected' });
-  assert.equal(await useAuthStore.getState().setRiderAvailability('online'), false);
-  assert.equal(useAuthStore.getState().user.status, 'rejected');
-});
-
-test('approved availability requires a fresh row and a server-confirmed conditional write', async () => {
-  const stale = rider({ status: 'approved' });
-  useAuthStore.setState({ user: stale, allUsers: [stale] });
-  api.fetchById = async () => rider({ status: 'suspended' });
-  assert.equal(await useAuthStore.getState().setRiderAvailability('online'), false);
-  assert.equal(useAuthStore.getState().user.status, 'suspended');
-  api.fetchById = async () => rider({ status: 'approved' });
+  const approved = rider({ status: 'approved' });
+  api.fetchById = async () => approved;
   api.setRiderAvailability = async (id, availability) => { calls.push(['availability', id, availability]); return rider({ status: 'approved', availability }); };
   assert.equal(await useAuthStore.getState().setRiderAvailability('online'), true);
-  assert.deepEqual(calls.at(-1), ['availability', 'rider-1', 'online']);
   assert.equal(useAuthStore.getState().user.availability, 'online');
-  api.fetchById = async () => { const error = new Error('offline'); error.stack = 'offline'; throw error; };
-  assert.equal(await useAuthStore.getState().setRiderAvailability('busy'), false);
+  assert.deepEqual(calls.at(-1), ['availability', 'rider-1', 'online']);
 });
 
-test('a conditional availability write rejected after approval changes fails closed and refreshes', async () => {
-  const stale = rider({ status: 'approved' });
-  useAuthStore.setState({ user: stale, allUsers: [stale] });
+test('a rejected conditional availability write refreshes the latest rider status', async () => {
+  const approved = rider({ status: 'approved' });
+  useAuthStore.setState({ user: approved, allUsers: [approved] });
   let reads = 0;
-  api.fetchById = async () => ++reads === 1 ? stale : rider({ status: 'suspended' });
+  api.fetchById = async () => ++reads === 1 ? approved : rider({ status: 'suspended' });
   api.setRiderAvailability = async () => null;
   assert.equal(await useAuthStore.getState().setRiderAvailability('online'), false);
-  assert.equal(reads, 2);
-  assert.equal(useAuthStore.getState().user.status, 'suspended');
-  assert.equal(useAuthStore.getState().user.availability, 'offline');
-});
-
-test('signup uses only server-confirmed profiles and never lets the role input grant manager', async () => {
-  await assert.rejects(useAuthStore.getState().signupDirect({ name: 'X', role: 'manager' }), /appropriate sign-up/);
-  assert.deepEqual(calls, []);
-  api.registerCustomer = async () => { throw new Error('server unavailable'); };
-  await assert.rejects(useAuthStore.getState().signupDirect({ name: 'X', role: 'customer' }), /unavailable/);
-  assert.equal(useAuthStore.getState().user, null);
-  api.registerCustomer = async data => { calls.push(['registerCustomer', data]); return customer(data); };
-  await useAuthStore.getState().signupDirect({ name: 'Customer', email: 'c@example.test', role: 'customer' });
-  assert.deepEqual(calls[0], ['registerCustomer', { name: 'Customer', email: 'c@example.test', phone: undefined }]);
-  await useAuthStore.getState().signupRiderDirect({ name: 'Rider', email: 'r@example.test', vehicleType: 'car', vehiclePlate: 'ABC', nationalIdUrl: '', photoUrl: '' });
-  assert.equal(useAuthStore.getState().user.role, 'rider');
-  assert.equal(useAuthStore.getState().user.status, 'pending');
-  assert.deepEqual(calls.at(-1), ['theme', 'light']);
-  assert.ok(!calls.some(c => c[0] === 'upsert'));
-});
-
-test('an old direct sign-in cannot overwrite a newer sign-in or revive a logged-out session', async () => {
-  let resolveFirst;
-  api.findByContact = contact => contact === 'first@example.test'
-    ? new Promise(resolve => { resolveFirst = resolve; })
-    : Promise.resolve(rider({ email: 'second@example.test' }));
-  const first = useAuthStore.getState().loginDirect('first@example.test', 'rider');
-  assert.equal(await useAuthStore.getState().loginDirect('second@example.test', 'rider'), true);
-  resolveFirst(rider({ email: 'first@example.test' }));
-  assert.equal(await first, false);
-  assert.equal(useAuthStore.getState().user.email, 'second@example.test');
-  const next = useAuthStore.getState().loginDirect('first@example.test', 'rider');
-  useAuthStore.getState().logout();
-  resolveFirst(rider({ email: 'first@example.test' }));
-  assert.equal(await next, false);
-  assert.equal(useAuthStore.getState().user, null);
+  assert.equal(reads, 2); assert.equal(useAuthStore.getState().user.status, 'suspended');
 });
 
 test('profile editing preserves role and approval while still updating normal fields', () => {
@@ -242,36 +226,63 @@ test('verification changes to pending/offline only after the server confirms and
   assert.ok(!JSON.stringify(useAuthStore.getState().user).includes('profileDataUrl'));
 });
 
-test('refresh invalidates missing or role-changed saved profiles and cannot undo logout', async () => {
-  const saved = customer();
-  useAuthStore.setState({ user: saved, allUsers: [saved] });
+
+test('refresh rejects missing, wrong-session and role-changed saved profiles without undoing logout', async () => {
+  const saved = rider(); useAuthStore.setState({ user: saved, allUsers: [saved] });
   api.fetchById = async () => null;
   assert.equal(await useAuthStore.getState().refreshCurrentUser(), null);
   assert.equal(useAuthStore.getState().user, null);
-  useAuthStore.setState({ user: saved });
-  api.fetchById = async () => customer({ role: 'manager' });
+  useAuthStore.setState({ user: saved }); session = null;
+  await assert.rejects(useAuthStore.getState().refreshCurrentUser(), /sign-in is required/);
+  assert.equal(useAuthStore.getState().user, null);
+  useAuthStore.setState({ user: saved }); session = authUser('rider@example.test', 'link');
+  await assert.rejects(useAuthStore.getState().refreshCurrentUser(), /needs review/);
+  assert.equal(useAuthStore.getState().user, null);
+  useAuthStore.setState({ user: saved }); session = authUser('rider@example.test');
+  api.fetchById = async () => rider({ role: 'manager' });
   assert.equal(await useAuthStore.getState().refreshCurrentUser(), null);
   assert.equal(useAuthStore.getState().user, null);
   let resolve;
   api.fetchById = () => new Promise(r => { resolve = r; });
   useAuthStore.setState({ user: saved });
   const refresh = useAuthStore.getState().refreshCurrentUser();
+  while (!resolve) await new Promise(r => setImmediate(r));
   useAuthStore.getState().logout();
   resolve(saved);
-  assert.equal(await refresh, null);
+  await assert.rejects(refresh, /sign-in changed|session changed/);
   assert.equal(useAuthStore.getState().user, null);
 });
 
-test('legacy contact and local OTP paths cannot open or create a manager session', async () => {
-  const manager = customer({ id: 'manager', role: 'manager', email: 'support.deliveryboysgh@gmail.com' });
-  api.findByContact = async () => { calls.push(['unexpected manager lookup']); return manager; };
-  assert.equal(await useAuthStore.getState().loginDirect(manager.email, 'manager'), false);
+test('delivery flows cannot open a manager by contact or password', async () => {
+  await assert.rejects(useAuthStore.getState().loginWithPassword('support.deliveryboysgh@gmail.com', 'valid-password', 'customer'), /manager sign-in/);
+  await assert.rejects(useAuthStore.getState().openVerifiedProfile('manager'), /needs review/);
   assert.equal(useAuthStore.getState().user, null);
-  assert.deepEqual(calls, []);
-  assert.throws(() => useAuthStore.getState().login(manager.email, 'manager'), /verified manager/);
-  assert.throws(() => useAuthStore.getState().signup({ name: 'X', email: manager.email, role: 'manager' }), /verified manager/);
-  useAuthStore.setState({ otpPending: { contact: manager.email, otp: '123456', role: 'manager', method: 'email' } });
-  assert.equal(useAuthStore.getState().verifyOTP('123456'), false);
+});
+
+
+test('same-user Auth session changes invalidate an in-flight profile check even when no app user is installed', async () => {
+  let finish;
+  api.fetchById = () => new Promise(resolve => { finish = resolve; });
+  const pending = useAuthStore.getState().openVerifiedProfile('rider');
+  while (!finish) await new Promise(resolve => setImmediate(resolve));
+  // A recovery/link session for the same Auth ID and email must not inherit
+  // an identity RPC that was authorized by the previous password session.
+  session = authUser('rider@example.test', 'link');
+  noteAuthSessionChange();
+  finish(rider());
+  await assert.rejects(pending, /session changed/);
   assert.equal(useAuthStore.getState().user, null);
-  assert.equal(useAuthStore.getState().otpPending, null);
+});
+
+test('a failed older password attempt cannot sign out a newer Auth session', async () => {
+  let finish;
+  api.fetchById = () => new Promise(resolve => { finish = resolve; });
+  const pending = useAuthStore.getState().loginWithPassword('rider@example.test', 'valid-password', 'rider');
+  while (!finish) await new Promise(resolve => setImmediate(resolve));
+  session = authUser('rider@example.test', 'link');
+  noteAuthSessionChange();
+  finish(rider());
+  await assert.rejects(pending, /session changed/);
+  assert.equal(session.method, 'link');
+  assert.equal(useAuthStore.getState().user, null);
 });

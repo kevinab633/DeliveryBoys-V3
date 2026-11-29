@@ -57,12 +57,13 @@ test('creation and generic update paths cannot persist a client-chosen assignmen
   assert.deepEqual(calls, []);
 });
 
-test('existing cancellation and other rider status updates still use direct lifecycle writes', async () => {
+test('existing cancellation, pickup, transit and delivered paths still use direct lifecycle writes', async () => {
   syncService.broadcastOrderStatus('order', 'picked_up', 123);
+  syncService.broadcastOrderStatus('order', 'in_transit', 124);
+  syncService.broadcastOrderStatus('order', 'delivered', 125);
   syncService.broadcastOrderCancelled('order', 'cancelled_by_customer');
   const updates = calls.filter(call => call[0] === 'update');
-  assert.equal(updates.length, 2);
-  assert.equal(updates[0][1].status, 'picked_up');
-  assert.equal(updates[1][1].status, 'cancelled');
-  assert.equal(updates[1][1].cancel_reason, 'cancelled_by_customer');
+  assert.deepEqual(updates.map(call => call[1].status), ['picked_up', 'in_transit', 'delivered', 'cancelled']);
+  assert.equal(updates[3][1].cancel_reason, 'cancelled_by_customer');
+  assert.ok(updates.every(call => !('rider_id' in call[1]) && !('rider_name' in call[1])));
 });

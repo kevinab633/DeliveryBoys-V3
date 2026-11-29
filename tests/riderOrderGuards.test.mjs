@@ -101,7 +101,7 @@ test('offline or mismatched Auth sessions cannot send an acceptance RPC', async 
   await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /Go online/);
   authState = { user: rider('approved'), allUsers: [] };
   authUser = { email: 'someone-else@example.test', email_confirmed_at: '2026-01-01' };
-  await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /Sign in with Google/);
+  await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /email and password or Google/);
   assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'broadcast'));
 });
 

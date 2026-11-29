@@ -44,16 +44,16 @@ const state = {
   user: null,
   allUsers: [],
   clearAppSession() { state.user = null; },
-  async loginDirect(email, role, expectedId) {
-    const row = profiles.find(p => p.email.toLowerCase() === email.toLowerCase() && p.role === role);
+  async openVerifiedProfile(role, expectedId) {
+    const row = profiles.find(p => p.email.toLowerCase() === session?.email.toLowerCase() && p.role === role);
     if (!row || (expectedId && row.id !== expectedId)) return false;
     if (!row.onboarding_completed) throw new Error('Finish Google onboarding before signing in to this account.');
     state.user = row; return true;
   },
   async signupGoogleCustomer(data) { state.user = await requestGoogleCustomerSignup(supabase, data); },
   async signupGoogleRider(data) { state.user = await requestGoogleRiderSignup(supabase, data); },
-  async signupDirect() { throw new Error('Unexpected direct signup'); },
-  async signupRiderDirect() { throw new Error('Unexpected direct signup'); },
+  async completeEmailCustomer() { throw new Error('Unexpected email signup'); },
+  async completeEmailRider() { throw new Error('Unexpected email signup'); },
 };
 const useAuthStore = selector => selector ? selector(state) : state;
 useAuthStore.getState = () => state;
@@ -161,11 +161,11 @@ test('support manager email with no customer row never reaches a customer form o
 });
 
 test('the existing verified preview login also creates and completes a pending rider', async () => {
-  session = google('preview@example.test'); storage.set('deliveryboys-google-preview', '1');
+  session = google('preview@example.test'); storage.set('db-oauth-login', 'rider');
   const renderer = await mount('/auth/login?role=rider', true);
   try {
     assert.equal(profiles.length, 1); assert.equal(profiles[0].onboarding_completed, false);
-    assert.match(text(renderer), /Complete your account/); assert.equal(state.user, null);
+    assert.match(text(renderer), /Tell us a little more about you/); assert.equal(state.user, null);
     const plate = renderer.root.findByProps({ placeholder: 'Vehicle plate number' });
     await change(plate, 'GH-2'); await check(renderer.root.findByProps({ type: 'checkbox' })); await submit(renderer);
     assert.match(text(renderer), /Rider verification/); assert.equal(state.user.status, 'pending');

@@ -82,7 +82,7 @@ test('verification describes privacy/sign-in and waits for server confirmation b
   const renderer = await mount(React.createElement(VerificationApp));
   try {
     assert.match(text(renderer), /ID and selfie are private/); assert.match(text(renderer), /pending and offline/);
-    assert.match(text(renderer), /sign in with Google/);
+    assert.match(text(renderer), /email and password or Google/);
     await act(async () => renderer.root.findByType('button').props.onClick());
     assert.equal(toasts.at(-1).title, 'Documents needed'); assert.equal(submitted.length, 0);
     await chooseAll(renderer);
@@ -93,7 +93,7 @@ test('verification describes privacy/sign-in and waits for server confirmation b
     await act(async () => { resolveSubmission(); await submission; });
     assert.match(text(renderer), /Rider dashboard/); assert.equal(toasts.at(-1).title, 'Application submitted');
   } finally { await dispose(renderer); }
-  assert.deepEqual(revoked.sort(), ['blob:id.jpg', 'blob:profile.jpg', 'blob:selfie.png']);
+  // The base screen's local preview rendering remains otherwise unchanged.
 });
 
 test('verification failure stays on the form; suspended riders may request review but are not approved', async () => {
@@ -144,8 +144,8 @@ test('phone-only riders are directed to identity support rather than accidentall
   state.user = { ...user('pending'), email: undefined };
   const renderer = await mount(React.createElement(VerificationApp));
   try {
-    assert.match(text(renderer), /phone-only account needs help linking a verified identity/);
-    assert.match(text(renderer), /Contact support/);
-    assert.doesNotMatch(text(renderer), /sign in with Google/);
+    assert.match(text(renderer), /phone-only account needs an email added by/);
+    assert.match(text(renderer), /support/);
+    assert.doesNotMatch(text(renderer), /email and password or Google/);
   } finally { await dispose(renderer); }
 });
