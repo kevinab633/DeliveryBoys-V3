@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Mail, Phone, User, ArrowRight, Bike, Shield, Car, Truck } from 'lucide-react';
+import { Mail, Phone, User, ArrowRight, Bike } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 import { useThemeStore } from '../stores/themeStore';
 import { cn } from '../lib/utils';
@@ -11,7 +11,6 @@ import { finishGoogleSignIn, GOOGLE_ONBOARDING_KEY, NO_ACCOUNT_MESSAGE } from '.
 
 const googleLoginKey = 'db-oauth-login';
 const googleSignupKey = GOOGLE_ONBOARDING_KEY;
-const googleManagerKey = 'db-oauth-manager';
 
 export function LoginPage() {
   const dk = useThemeStore(s => s.theme === 'dark');
@@ -378,93 +377,4 @@ export function SignupPage() {
   );
 }
 
-export function ManagerLoginPage() {
-  const dk = useThemeStore(s => s.theme === 'dark');
-  const { loginDirect, clearAppSession } = useAuthStore();
-  const navigate = useNavigate();
-  const [contact, setContact] = useState('admin@deliveryboys.gh');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (sessionStorage.getItem(googleManagerKey) !== '1') return;
-    sessionStorage.removeItem(googleManagerKey);
-    void (async () => {
-      setBusy(true);
-      try {
-        const result = await finishGoogleSignIn(supabase, 'manager', loginDirect, clearAppSession);
-        if (result.state === 'signed-in') navigate('/manager');
-        else setError(NO_ACCOUNT_MESSAGE);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to check your account. Please try again.');
-      } finally { setBusy(false); }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const continueWithGoogle = async () => {
-    setError('');
-    setBusy(true);
-    sessionStorage.setItem(googleManagerKey, '1');
-    try {
-      const { error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: 'google', options: { redirectTo: `${window.location.origin}/manager/login` },
-      });
-      if (oauthError) throw oauthError;
-    } catch {
-      sessionStorage.removeItem(googleManagerKey);
-      setError('Google sign-in is unavailable. Please try again.');
-      setBusy(false);
-    }
-  };
-
-  // NOTE: OTP verification removed for now — will be re-added later.
-  const handleSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!contact) {
-      setError('Please enter your manager email or phone.');
-      return;
-    }
-    setError('');
-    setBusy(true);
-    try {
-      const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
-      if (signOutError) throw signOutError;
-      const found = await loginDirect(contact, 'manager');
-      if (!found) {
-        setError(NO_ACCOUNT_MESSAGE);
-        return;
-      }
-      navigate('/manager');
-    } catch {
-      setError('Unable to check your account. Please try again.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const inp = cn('w-full px-4 py-3.5 rounded-xl text-sm border transition', dk ? 'bg-surface-dark-3 border-white/10 text-white placeholder:text-white/30' : 'bg-gray-50 border-gray-200 text-gray-900 placeholder:text-gray-400');
-
-  return (
-    <div className="relative isolate pt-20 min-h-screen flex items-center justify-center overflow-hidden px-4">
-      <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
-        className={cn('relative z-10 w-full max-w-md p-8 rounded-2xl border', dk ? 'bg-surface-dark-2 border-white/5' : 'bg-white border-gray-200 shadow-xl')}>
-        <div className="text-center mb-8">
-          <div className="w-16 h-16 rounded-full bg-brand/10 flex items-center justify-center mx-auto mb-4"><Shield size={32} className="text-brand" /></div>
-          <h1 className={cn('text-2xl font-extrabold', dk ? 'text-white' : 'text-gray-900')}>Manager Access</h1>
-          <p className={cn('text-sm mt-1', dk ? 'text-white/50' : 'text-gray-500')}>Authorized personnel only</p>
-        </div>
-        <form onSubmit={handleSignIn} className="space-y-4">
-          <input type="text" value={contact} onChange={e => setContact(e.target.value)} placeholder="Manager email or phone" className={inp} />
-          {error && <p className="text-red-400 text-sm text-center">{error}</p>}
-          <button type="submit" disabled={busy} className="w-full bg-brand text-white py-3.5 rounded-full font-bold hover:bg-brand-dark transition disabled:opacity-60">{busy ? 'Checking…' : 'Sign In'}</button>
-          <button type="button" disabled={busy} onClick={continueWithGoogle}
-            className={cn('w-full py-3.5 rounded-full font-bold border transition disabled:opacity-60', dk ? 'border-white/10 text-white' : 'border-gray-200 text-gray-800')}>
-            Continue with Google
-          </button>
-          <p className={cn('text-center text-xs', dk ? 'text-white/40' : 'text-gray-500')}>Use the manager Google account to approve or review riders.</p>
-        </form>
-      </motion.div>
-    </div>
-  );
-}
+export { default as ManagerLoginPage } from './ManagerLogin';

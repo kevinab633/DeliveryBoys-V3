@@ -52,7 +52,10 @@ token. The provider in account metadata alone does not establish that the
 current session used Google: a linked account may also have a password session.
 Step 3 must strengthen this with a server-verified session authentication
 method, and test Google and password sessions for the same linked account.
-Do not treat the current function or UI as complete authorization enforcement.
+The unapplied PR #8 guard uses a separate support-account AMR check; it does
+not replace `public.is_manager()` or fix the provider-specific AMR limitation
+noted in the handoff. Do not treat the current function or UI as complete
+authorization enforcement.
 
 ## Owner manager row rollback (only the specifically created row)
 
@@ -179,11 +182,12 @@ The migration removes the quarantine policy when it is safely reapplied.
 Removing these protections restores the old, insecure direct-write behavior,
 including the ability to put data in the publicly readable `selfie_url` column.
 Disable old verification uploads until a privacy-safe recovery is ready. The
-updated app's onboarding, registration, verification and acceptance RPC calls
-will fail closed; coordinate rollback with the matching client. Incomplete
-profiles, bound identities, uploaded images and retained photo markers need an
-owner-reviewed recovery plan. The following is a review note, **not an instruction to run
-against live without the owner's explicit authorization**:
+updated app's manager sign-in, onboarding, registration, verification and
+acceptance RPC calls will fail closed; coordinate rollback with the matching
+client. Incomplete profiles, bound identities, uploaded images and retained
+photo markers need an owner-reviewed recovery plan. The following is a review
+note, **not an instruction to run against live without the owner's explicit
+authorization**:
 
 ```sql
 begin;
@@ -209,6 +213,8 @@ drop function if exists public.submit_rider_verification(text,text,text,text);
 drop function if exists public.prepare_rider_verification(text);
 drop function if exists public.rider_verification_documents(text);
 drop function if exists public.my_step1_manager_identity();
+drop function if exists public.my_manager_identity();
+drop function if exists public.deliveryboys_is_verified_manager();
 drop function if exists public.rider_verification_can_upload(text,text);
 drop function if exists public.rider_verification_can_read(text,text);
 drop function if exists deliveryboys_rider_guard.verified_rider_id();

@@ -20,10 +20,10 @@ test('email auth does not accept or send an application role', async () => {
   ]);
 });
 
-test('manager email is not accepted by client email/password flows', async () => {
+test('customer-only email flows send the support address to the dedicated manager sign-in page', async () => {
   const auth = createEmailPasswordAuth({ auth: {} });
   const generatedValue = crypto.randomUUID();
-  await assert.rejects(auth.signUp('SUPPORT.DELIVERYBOYSGH@GMAIL.COM', generatedValue, 'https://example.test', 'Name'), /Google/);
-  await assert.rejects(auth.signIn('support.deliveryboysgh@gmail.com', generatedValue), /Google/);
-  await assert.rejects(auth.resetPassword('support.deliveryboysgh@gmail.com', 'https://example.test'), /Google/);
+  await assert.rejects(auth.signUp('SUPPORT.DELIVERYBOYSGH@GMAIL.COM', generatedValue, 'https://example.test', 'Name'), /manager sign-in/);
+  await assert.rejects(auth.signIn('support.deliveryboysgh@gmail.com', generatedValue), /manager sign-in/);
+  await assert.rejects(auth.resetPassword('support.deliveryboysgh@gmail.com', 'https://example.test'), /manager sign-in/);
 });

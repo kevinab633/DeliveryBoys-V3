@@ -13,8 +13,6 @@ globalThis.window = { location: { origin: 'https://example.test' } };
 let session;
 let profiles;
 let calls;
-let managerLinked;
-let identityErrorCode;
 const google = email => ({ id: 'auth-1', email, email_confirmed_at: 'yes', app_metadata: { provider: 'google' }, user_metadata: { full_name: 'Google Name' } });
 const supabase = {
   auth: {
@@ -25,8 +23,6 @@ const supabase = {
   async rpc(name, params) {
     calls.push([name, params]);
     if (!session?.email_confirmed_at) return { error: { code: '42501' }, data: null };
-    if (name === 'my_deliveryboys_identities') return { error: { code: identityErrorCode }, data: null };
-    if (name === 'my_step1_manager_identity') return { error: null, data: managerLinked ? [{ app_user_id: 'manager', app_role: 'manager' }] : [] };
     const role = name.includes('rider') ? 'rider' : 'customer';
     let row = profiles.find(p => p.role === role && p.email === session.email);
     if (name.startsWith('begin_google')) {
@@ -101,7 +97,7 @@ const module = { exports: {} };
 new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
 const { App } = module.exports;
 
-beforeEach(() => { storage.clear(); session = null; profiles = []; calls = []; state.user = null; state.allUsers = []; managerLinked = false; identityErrorCode = 'PGRST202'; });
+beforeEach(() => { storage.clear(); session = null; profiles = []; calls = []; state.user = null; state.allUsers = []; });
 async function mount(path, preview = false) {
   let renderer;
   await act(async () => { renderer = TestRenderer.create(React.createElement(React.StrictMode, null, React.createElement(App, { path, preview }))); });
@@ -177,30 +173,13 @@ test('the existing verified preview login also creates and completes a pending r
   } finally { await dispose(renderer); }
 });
 
-test('verified preview manager uses the step-1 linked identity only when the older draft RPC is absent', async () => {
-  session = google('support.deliveryboysgh@gmail.com'); storage.set('deliveryboys-google-preview', '1');
-  profiles = [{ id: 'manager', role: 'manager', name: 'Manager', email: session.email }]; managerLinked = true;
+test('verified preview manager uses the same support-only Google and password screen', async () => {
   const renderer = await mount('/manager/login', true);
   try {
-    assert.match(text(renderer), /Manager dashboard/); assert.equal(state.user.id, 'manager');
-    assert.ok(calls.some(call => Array.isArray(call) && call[0] === 'my_step1_manager_identity'));
-    assert.ok(!calls.some(call => Array.isArray(call) && call[0] === 'link_auth_user'));
+    assert.match(text(renderer), /support.deliveryboysgh@gmail.com/);
+    assert.ok(renderer.root.findByProps({ 'aria-label': 'Manager email' }));
+    assert.ok(renderer.root.findByProps({ 'aria-label': 'Password' }));
+    assert.match(text(renderer), /Continue with Google/);
+    assert.ok(!calls.some(call => Array.isArray(call) && ['my_deliveryboys_identities', 'my_step1_manager_identity', 'link_auth_user'].includes(call[0])));
   } finally { await dispose(renderer); }
-});
-
-test('verified preview manager never falls back on an authorization error or opens an unlinked profile', async () => {
-  session = google('support.deliveryboysgh@gmail.com'); storage.set('deliveryboys-google-preview', '1');
-  profiles = [{ id: 'manager', role: 'manager', name: 'Manager', email: session.email }]; identityErrorCode = '42501'; managerLinked = true;
-  const first = await mount('/manager/login', true);
-  try {
-    assert.doesNotMatch(text(first), /Manager dashboard/); assert.equal(state.user, null);
-    assert.ok(!calls.some(call => Array.isArray(call) && call[0] === 'my_step1_manager_identity'));
-  } finally { await dispose(first); }
-  session = google('support.deliveryboysgh@gmail.com'); storage.set('deliveryboys-google-preview', '1');
-  identityErrorCode = 'PGRST202'; managerLinked = false; calls = [];
-  const second = await mount('/manager/login', true);
-  try {
-    assert.doesNotMatch(text(second), /Manager dashboard/); assert.equal(state.user, null); assert.ok(calls.includes('signOut'));
-    assert.ok(calls.some(call => Array.isArray(call) && call[0] === 'my_step1_manager_identity'));
-  } finally { await dispose(second); }
 });

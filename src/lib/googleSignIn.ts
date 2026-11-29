@@ -29,11 +29,9 @@ export async function finishGoogleSignIn(
     }
 
     if (role === 'manager') {
-      // The manager path only opens an existing account; there is no manager
-      // registration operation in this flow.
-      if (!await loginExisting(user.email, role)) return { state: 'no-account' };
-      keepSession = true;
-      return { state: 'signed-in' };
+      // Manager sessions must use the dedicated server-verified flow, never a
+      // contact lookup, even when this helper receives a verified Google user.
+      throw new Error('Use the verified manager sign-in page.');
     }
 
     const operation = role === 'rider' ? 'begin_google_rider_onboarding' : 'begin_google_customer_onboarding';

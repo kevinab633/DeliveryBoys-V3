@@ -6,7 +6,7 @@ const managerEmail = 'support.deliveryboysgh@gmail.com';
 function customerEmail(email: string): string {
   const value = email.trim().toLowerCase();
   if (!value || !value.includes('@')) throw new Error('Enter a valid email address.');
-  if (value === managerEmail) throw new Error('The manager account must use Google sign-in.');
+  if (value === managerEmail) throw new Error('Use the verified manager sign-in page for this account.');
   return value;
 }
 

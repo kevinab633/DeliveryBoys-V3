@@ -268,8 +268,14 @@ test('only the server acceptance operation assigns an approved online verified r
     await as(db, 'anon');
     await assert.rejects(db.query(`select public.accept_delivery_order('${orders[0]}')`), /permission denied/);
     await assert.rejects(db.query(`update public.orders set rider_id='approved',status='accepted' where id='${orders[0]}'`), /server order acceptance/);
+    await assert.rejects(db.query(`update public.orders set rider_id='approved' where id='${orders[0]}'`), /server order acceptance/);
+    await assert.rejects(db.query(`update public.orders set rider_name='Spoofed' where id='${orders[0]}'`), /server order acceptance/);
+    await assert.rejects(db.query(`update public.orders set status='accepted' where id='${orders[0]}'`), /server order acceptance/);
     await assert.rejects(db.query(`update public.orders set status='picked_up' where id='${orders[0]}'`), /server order acceptance/);
     await assert.rejects(db.query(`insert into public.orders(id,rider_id,status) values ('dddddddd-dddd-4ddd-8ddd-dddddddddddd','approved','accepted')`), /server order acceptance/);
+    await assert.rejects(db.query(`insert into public.orders(id,status) values ('dddddddd-dddd-4ddd-8ddd-dddddddddddd','accepted')`), /server order acceptance/);
+    await assert.rejects(db.query(`insert into public.orders(id,status,rider_name) values ('dddddddd-dddd-4ddd-8ddd-dddddddddddd','pending','Spoofed')`), /server order acceptance/);
+    await assert.rejects(db.query(`insert into public.orders(id,status,rider_id) values ('${orders[0]}','accepted','approved') on conflict(id) do update set status=excluded.status,rider_id=excluded.rider_id`), /server order acceptance/);
     await as(db, 'service_role');
     await assert.rejects(db.query(`update public.orders set rider_id='approved',status='accepted' where id='${orders[0]}'`), /server order acceptance/);
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
@@ -283,7 +289,14 @@ test('only the server acceptance operation assigns an approved online verified r
     assert.equal(row.rider_id, 'approved'); assert.equal(row.rider_name, 'Approved Rider'); assert.equal(row.status, 'accepted');
     assert.equal(row.pickup.address, 'A'); assert.equal(typeof row.pickup.acceptedAt, 'number');
     await assert.rejects(db.query(`select public.accept_delivery_order('${orders[0]}')`), /no longer available/);
+    // A delayed creation upsert must not erase a server-confirmed assignment.
+    await as(db, 'anon');
+    await assert.rejects(db.query(`insert into public.orders(id,status,rider_id,rider_name) values ('${orders[0]}','pending',null,null)
+      on conflict(id) do update set status=excluded.status,rider_id=excluded.rider_id,rider_name=excluded.rider_name`), /server order acceptance/);
+    assert.deepEqual((await db.query(`select rider_id,rider_name,status from public.orders where id='${orders[0]}'`)).rows[0],
+      { rider_id: 'approved', rider_name: 'Approved Rider', status: 'accepted' });
     // Existing assignments may progress, but cannot be reassigned through direct writes.
+    await as(db, 'authenticated', ids.approved, jwt('approved@example.test'));
     await db.query(`update public.orders set status='picked_up' where id='${orders[0]}'`);
     await assert.rejects(db.query(`update public.orders set rider_id='other' where id='${orders[0]}'`), /server order acceptance/);
     // Explicitly document a remaining public-policy bypass: other fields remain writable.
@@ -437,7 +450,10 @@ test('private review requires a verified manager, rejects malformed metadata and
     await db.query("update storage.objects set metadata = jsonb_build_object('size',1000,'eTag','id-20','mimetype','image/jpeg') where name=$1", [paths.national]);
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
     await submitProof(db, 'pending', paths);
-    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'google' }, amr: [{ method: 'password' }] }));
+    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'email' }, amr: [{ method: 'password' }] }));
+    assert.deepEqual((await db.query("select * from public.rider_verification_documents('pending')")).rows[0], { national_id_path: paths.national, selfie_path: paths.selfie });
+    assert.equal((await db.query("select count(*)::int n from storage.objects where bucket_id='rider-verification'")).rows[0].n, 2);
+    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'google' }, amr: [{ method: 'otp' }] }));
     await assert.rejects(db.query("select * from public.rider_verification_documents('pending')"), /Verified rider or manager/);
     assert.equal((await db.query("select count(*)::int n from storage.objects where bucket_id='rider-verification'")).rows[0].n, 0);
     const attacker = '88888888-8888-4888-8888-888888888888';
@@ -492,7 +508,7 @@ test('first installation rolls back completely when bucket settings, RLS, or cli
   } finally { await db.close(); }
 });
 
-test('verified-preview manager fallback requires the existing step-1 link and current verified Google session', async () => {
+test('the step-1 manager compatibility RPC still requires a link and accepts the two supported methods', async () => {
   const db = await setup();
   try {
     await as(db, 'anon');
@@ -502,9 +518,82 @@ test('verified-preview manager fallback requires the existing step-1 link and cu
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []); // never auto-links
     assert.equal((await db.query('select * from public.link_auth_user()')).rows[0].result, 'linked');
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, [{ app_user_id: 'manager', app_role: 'manager' }]);
-    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'google' }, amr: [{ method: 'password' }] }));
+    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'email' }, amr: [{ method: 'password' }] }));
+    assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, [{ app_user_id: 'manager', app_role: 'manager' }]);
+    await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'google' }, amr: [{ method: 'otp' }] }));
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []);
     await as(db, 'authenticated', ids.other, jwt('other@example.test'));
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []);
+  } finally { await db.close(); }
+});
+
+test('support manager Google and password sessions can approve and reject, while other identities and methods fail closed', async () => {
+  const db = await setup();
+  const support = 'support.deliveryboysgh@gmail.com';
+  const password = JSON.stringify({ email: support, app_metadata: { provider: 'email' }, amr: [{ method: 'password' }] });
+  // A primary email provider is not the provider of this OAuth session.
+  const google = JSON.stringify({ email: support, app_metadata: { provider: 'email' }, amr: [{ method: 'oauth' }] });
+  const otp = JSON.stringify({ email: support, app_metadata: { provider: 'google' }, amr: [{ method: 'otp' }] });
+  try {
+    await as(db, 'anon');
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, false);
+    await assert.rejects(db.query('select * from public.my_manager_identity()'), /permission denied/);
+    await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
+
+    await as(db, 'authenticated', ids.manager, google);
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // no auto-creation
+    await db.query("insert into public.users(id,role,name,email) values ('support-manager','manager','Owner','support.deliveryboysgh@gmail.com')");
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows,
+      [{ app_user_id: 'support-manager', auth_user_id: ids.manager }]); // an existing unlinked manager is usable
+    await db.query("update public.users set status='approved' where id='pending'");
+    assert.equal((await db.query("select status from public.users where id='pending'")).rows[0].status, 'approved');
+    await db.query("update public.users set status='rejected',availability='offline' where id='pending'");
+    assert.deepEqual((await db.query("select status,availability from public.users where id='pending'")).rows[0],
+      { status: 'rejected', availability: 'offline' });
+
+    await as(db, 'authenticated', ids.manager, password);
+    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, false); // old helper remains unchanged
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, true);
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows,
+      [{ app_user_id: 'support-manager', auth_user_id: ids.manager }]);
+    await db.query("update public.users set status='rejected',availability='offline' where id='pending'");
+    assert.deepEqual((await db.query("select status,availability from public.users where id='pending'")).rows[0],
+      { status: 'rejected', availability: 'offline' });
+    await db.query("update public.users set status='approved' where id='pending'");
+    await db.query("update public.users set status='rejected',availability='offline' where id='pending'");
+
+    await as(db, 'authenticated', ids.manager, otp);
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
+    await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
+    // Even claims that would fool the legacy is_manager() cannot replace the
+    // Auth user's verified email in the new rider guard.
+    await as(db, 'authenticated', ids.other, jwt(support));
+    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, true);
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, false);
+    await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
+    await db.exec(`reset role; update auth.users set email='${support}' where id='${ids.unconfirmed}'`);
+    await as(db, 'authenticated', ids.unconfirmed, password);
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, false);
+
+    // OAuth AMR is generic: while an additional OAuth/SSO provider is linked,
+    // do not guess which provider authenticated this session.
+    await db.exec(`reset role; insert into auth.identities(user_id,provider) values ('${ids.manager}','github')`);
+    await as(db, 'authenticated', ids.manager, google);
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
+    await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
+    await as(db, 'authenticated', ids.manager, password);
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, true);
+    await db.exec(`reset role; delete from auth.identities where user_id='${ids.manager}' and provider='github'`);
+
+    await as(db, 'authenticated', ids.manager, google);
+    // The same generic OAuth claims now pass: this demonstrates the documented
+    // stale-token limitation, not proof of which provider issued the session.
+    assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, true);
+    await db.query("insert into public.users(id,role,name,email) values ('duplicate-manager','manager','Duplicate','support.deliveryboysgh@gmail.com')");
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // never pick a duplicate
+    await db.exec(`reset role; delete from public.users where id='duplicate-manager'; update public.users set auth_user_id='${ids.other}' where id='support-manager'`);
+    await as(db, 'authenticated', ids.manager, google);
+    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // another Auth link is not overwritten
+    assert.equal((await db.query("select auth_user_id from public.users where id='support-manager'")).rows[0].auth_user_id, ids.other);
   } finally { await db.close(); }
 });

@@ -1,48 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import supabase from '../lib/supabase';
-import { createVerifiedAuth, type AccountRole, type LinkedIdentity } from '../lib/verifiedAuth';
+import { createVerifiedAuth } from '../lib/verifiedAuth';
 import { finishGoogleSignIn, GOOGLE_ONBOARDING_KEY, NO_ACCOUNT_MESSAGE } from '../lib/googleSignIn';
 import { type VehicleType } from '../lib/types';
-import { usersApi } from '../lib/usersApi';
+import ManagerLoginPage from './ManagerLogin';
 import { useAuthStore } from '../stores/authStore';
 
 const auth = createVerifiedAuth(supabase);
 const oauthKey = 'deliveryboys-google-preview';
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong. Please try again.';
 
-async function previewManagerIdentities(): Promise<LinkedIdentity[]> {
-  try { return await auth.getLinkedIdentities(); }
-  catch (error) {
-    // The older preview draft may not be installed. Only then use the step-1
-    // compatibility RPC; it requires an existing manager link and verified
-    // Google session, and never calls link_auth_user or creates a profile.
-    const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
-    if (code !== 'PGRST202' && code !== '42883') throw error;
-    const { data, error: fallbackError } = await supabase.rpc('my_step1_manager_identity');
-    if (fallbackError) throw fallbackError;
-    if (!Array.isArray(data)) throw new Error('Manager identity unavailable.');
-    return data.filter((row): row is LinkedIdentity => typeof row.app_user_id === 'string' && row.app_role === 'manager');
-  }
-}
-
-/** Open an existing linked identity. The preview manager path still requires
- * its manager link; customer/rider onboarding uses the role-scoped server API. */
-async function openAccount(identities: LinkedIdentity[], navigate: ReturnType<typeof useNavigate>, requestedRole?: AccountRole) {
-  const identity = requestedRole ? identities.find(i => i.app_role === requestedRole)
-    : identities.find(i => i.app_role === 'manager') || identities.find(i => i.app_role === 'rider') || identities.find(i => i.app_role === 'customer');
-  if (!identity) return false;
-  const profile = await usersApi.fetchById(identity.app_user_id);
-  if (!profile || profile.role !== identity.app_role || profile.onboardingComplete === false) throw new Error('Your account profile is unavailable. Contact support.');
-  useAuthStore.setState(state => ({ user: profile, allUsers: [...state.allUsers.filter(u => u.id !== profile.id), profile], otpPending: null }));
-  navigate(identity.app_role === 'manager' ? '/manager' : identity.app_role === 'rider' ? '/rider/dashboard' : '/', { replace: true });
-  return true;
-}
-
+// The optional preview uses the same verified manager login as the main app;
+// it cannot fall back to an older, less-restrictive identity RPC.
 export function VerifiedLoginPage({ manager = false }: { manager?: boolean }) {
+  return manager ? <ManagerLoginPage /> : <VerifiedCustomerRiderLoginPage />;
+}
+
+function VerifiedCustomerRiderLoginPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const role: AccountRole = manager ? 'manager' : searchParams.get('role') === 'rider' ? 'rider' : 'customer';
+  const role: 'customer' | 'rider' = searchParams.get('role') === 'rider' ? 'rider' : 'customer';
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -51,46 +29,31 @@ export function VerifiedLoginPage({ manager = false }: { manager?: boolean }) {
     void (async () => {
       setBusy(true);
       try {
-        if (manager) {
-          // Preserve the preview's existing linked-manager check. It never
-          // creates a manager profile.
-          useAuthStore.getState().clearAppSession();
-          const identities = await previewManagerIdentities();
-          if (!await openAccount(identities, navigate, 'manager')) throw new Error(NO_ACCOUNT_MESSAGE);
+        const store = useAuthStore.getState();
+        const result = await finishGoogleSignIn(supabase, role, store.loginDirect, store.clearAppSession);
+        if (result.state === 'onboarding') {
+          sessionStorage.setItem(GOOGLE_ONBOARDING_KEY, role);
+          navigate(`/auth/signup?role=${role}`, { replace: true });
+        } else if (result.state === 'signed-in') {
+          sessionStorage.removeItem(GOOGLE_ONBOARDING_KEY);
+          navigate(role === 'rider' ? '/rider/dashboard' : '/', { replace: true });
         } else {
-          const store = useAuthStore.getState();
-          const result = await finishGoogleSignIn(supabase, role, store.loginDirect, store.clearAppSession);
-          if (result.state === 'onboarding') {
-            sessionStorage.setItem(GOOGLE_ONBOARDING_KEY, role);
-            navigate(`/auth/signup?role=${role}`, { replace: true });
-          } else if (result.state === 'signed-in') {
-            sessionStorage.removeItem(GOOGLE_ONBOARDING_KEY);
-            navigate(role === 'rider' ? '/rider/dashboard' : '/', { replace: true });
-          } else {
-            setError(NO_ACCOUNT_MESSAGE);
-          }
+          setError(NO_ACCOUNT_MESSAGE);
         }
       } catch (err) {
-        if (manager) {
-          try {
-            const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
-            if (signOutError) throw signOutError;
-          } catch { setError('Could not sign out of Google. Please try again.'); return; }
-        }
         setError(message(err));
       } finally { setBusy(false); }
     })();
-  }, [manager, role, navigate]);
+  }, [role, navigate]);
   const google = async () => {
     setBusy(true); setError(''); sessionStorage.removeItem(GOOGLE_ONBOARDING_KEY); sessionStorage.setItem(oauthKey, '1');
-    const path = manager ? '/manager/login' : `/auth/login?role=${role}`;
-    try { await auth.signInWithGoogle(`${window.location.origin}${path}`); }
+    try { await auth.signInWithGoogle(`${window.location.origin}/auth/login?role=${role}`); }
     catch (err) { sessionStorage.removeItem(oauthKey); setError(message(err)); setBusy(false); }
   };
-  return <main className="mx-auto min-h-screen max-w-md px-4 py-28"><h1 className="mb-6 text-3xl font-bold">{manager ? 'Manager access' : 'Sign in'}</h1>
+  return <main className="mx-auto min-h-screen max-w-md px-4 py-28"><h1 className="mb-6 text-3xl font-bold">Sign in</h1>
     <p className="mb-4">Use your Google account to continue.</p>{error && <p role="alert" className="mb-4 text-red-500">{error}</p>}
     <button type="button" onClick={google} disabled={busy} className="w-full rounded-full bg-brand px-4 py-3 font-bold text-white">{busy ? 'Connecting…' : 'Continue with Google'}</button>
-    {!manager && <p className="mt-4">New here? <Link className="text-brand" to={`/auth/signup?role=${role}`}>Create an account</Link></p>}</main>;
+    <p className="mt-4">New here? <Link className="text-brand" to={`/auth/signup?role=${role}`}>Create an account</Link></p></main>;
 }
 
 export function VerifiedSignupPage() {

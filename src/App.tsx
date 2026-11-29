@@ -15,6 +15,7 @@ import ToastContainer from './components/Toast';
 import CookieConsent from './components/CookieConsent';
 import { DebugErrorBoundary } from './components/DebugBanner';
 import { PageSkeleton } from './components/Skeleton';
+import ManagerOnly from './components/ManagerOnly';
 import Home from './pages/Home';
 import Services from './pages/Services';
 import Book from './pages/Book';
@@ -86,7 +87,7 @@ function AppContent() {
           await useAuthStore.getState().refreshCurrentUser();
         } catch (err) {
           console.warn('[App] Could not refresh the saved account:', err);
-          if (useAuthStore.getState().user?.id === current.id) useAuthStore.setState({ user: null });
+          if (useAuthStore.getState().user?.id === current.id) useAuthStore.getState().clearAppSession();
         }
       }
       if (active) setSessionReady(true);
@@ -200,7 +201,7 @@ function AppContent() {
           <Route path="/rider/signup" element={<Navigate to="/auth/signup?role=rider" replace />} />
           <Route path="/manager/login" element={VERIFIED_AUTH_PREVIEW ? <VerifiedLoginPage manager /> : <ManagerLoginPage />} />
           <Route path="/rider/dashboard" element={<RiderDashboard />} />
-          <Route path="/manager" element={<ManagerDashboard />} />
+          <Route path="/manager" element={<ManagerOnly><ManagerDashboard /></ManagerOnly>} />
           <Route path="/profile" element={<Profile />} />
           <Route path="/my-orders" element={<CustomerOnly><MyOrders /></CustomerOnly>} />
           <Route path="/rider/verification" element={<VerificationPage />} />

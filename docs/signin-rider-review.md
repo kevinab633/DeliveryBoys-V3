@@ -46,9 +46,10 @@ object; the SQL file is the authoritative, complete statement list.
    trusted-role grants are not changed. Its transaction-scoped exception can
    only yield pending/offline, not approval.
 8. Create/replace private `has_verified_email`, `verified_manager`,
-   `verified_rider_id`, and public boolean RLS helpers
-   `rider_verification_can_upload`/`rider_verification_can_read`; revoke private
-   access and grant the RLS helpers so policies can evaluate them.
+   `verified_rider_id`, public boolean `deliveryboys_is_verified_manager`, and
+   the public Storage RLS helpers `rider_verification_can_upload`/
+   `rider_verification_can_read`; revoke private access and grant the booleans
+   needed by the invoker trigger and policies.
 9. `DROP POLICY IF EXISTS` and `CREATE POLICY` for this migration's own three
    `deliveryboys_pr8_bucket_isolate_{insert,update,delete}` policies on
    `storage.buckets`; drop the prior rollback quarantine if present, then
@@ -58,9 +59,10 @@ object; the SQL file is the authoritative, complete statement list.
    other policies, and block ordinary client update/deletion of evidence.
 10. Create/replace `public.prepare_rider_verification`,
     `rider_verification_documents`, `my_step1_manager_identity`,
-    `rider_public_profile_photo`, and `submit_rider_verification`; revoke
-    default grants and grant verified operations to `authenticated`. Only the
-    deliberately public **profile-photo** RPC is also granted to `anon`.
+    `my_manager_identity`, `rider_public_profile_photo`, and
+    `submit_rider_verification`; revoke default grants and grant verified
+    operations to `authenticated`. Only the deliberately public
+    **profile-photo** RPC is also granted to `anon`.
 11. Create/replace private `guard_user_fields` and the
     `rider_server_guard_users` before-insert/update trigger. Protect role,
     status, listed approval fields, onboarding, the public selfie column, and
@@ -70,6 +72,52 @@ object; the SQL file is the authoritative, complete statement list.
     `rider_server_guard_orders` before-insert/update trigger.
 13. `COMMIT`. A failure aborts the transaction; no existing users/orders
     policies or historical rows are deleted by this file.
+
+### Manager sign-in and review
+
+- The manager login screen offers Google or email/password for
+  `support.deliveryboysgh@gmail.com` only. Email is checked before calling
+  Supabase `signInWithPassword`; merely entering a contact cannot create a
+  manager session. The optional verified preview uses the same screen. The
+  generic Google and legacy local OTP/contact paths cannot open a manager.
+- The client obtains a fresh Auth user, calls `my_manager_identity()`, rechecks
+  the Auth user, and opens only the returned existing manager profile. The
+  dashboard rechecks that identity on entry, Auth changes and resume; a cached
+  app role is not enough. The RPC creates or links nothing. It requires exactly
+  one complete manager row with the support email; an unlinked row is allowed,
+  but a row linked to a different Auth ID or duplicate manager rows fail
+  closed. A separately owned support customer row does not substitute for it.
+- The SQL rider-field trigger and private evidence helpers now use the same
+  verified-support check: confirmed email from `auth.users`, plus an Auth JWT
+  AMR of `password`, or `oauth` with a Google identity and no other currently
+  linked OAuth/SSO identity. The trigger remains invoker-security; a boolean
+  definer wrapper reads Auth metadata without exposing it to clients. Unlike
+  the dashboard identity RPC, this rider/evidence check does not require a
+  manager profile row; the verified support Auth account is its authority.
+  The earlier step-1 compatibility RPC still requires its existing link.
+- **Provisioning is not part of this PR.** Email/password requires that the
+  existing support Auth account already has a password and the email provider
+  is enabled; Google requires Google Auth and the associated identity. Confirm
+  those settings and the unique manager profile during a separately authorized
+  rollout. No password, account, provider setting, or manager link was created
+  or changed here. A missing RPC, ambiguous profile or failed Auth check denies
+  access rather than falling back to contact-only login.
+- **Method-proof limitation / release gate:** Supabase's ordinary AMR says
+  `oauth`, not which OAuth provider was used; it can also say `password` without
+  indicating whether email or phone was the login identifier. The UI offers
+  only the specified email and Google. The SQL rejects an OAuth session while
+  a non-Google OAuth/SSO identity is currently linked, but cannot identify an
+  older OAuth token issued before a different provider was unlinked; the
+  password check proves the support account's password, not the identifier
+  entered. **The requested exact provider/identifier restriction is therefore
+  not fully guaranteed.** Before rollout, use trusted provider-specific session
+  proof or backend verification and test it in an authorized environment; also
+  review provider configuration and revoke unsuitable existing sessions where
+  authorized. Upstream Auth source observations are not proof of the deployed
+  version. `public.is_manager()` itself is unchanged; other policies/functions
+  that use it are not automatically updated for password sessions and must be
+  audited before rollout. Existing permissive data policies remain a separate
+  security problem.
 
 ### Verification and review behavior
 
@@ -109,8 +157,34 @@ object; the SQL file is the authoritative, complete statement list.
   submit private proof or accept orders without a matching verified Auth
   session. For an existing email rider, the UI points to Google sign-in using
   that email; a phone-only rider is directed to support for a reviewed identity
-  link. The verified manager preview fallback requires an existing step-1
-  manager link and does not create or link a profile.
+  link. The current manager screen uses the dedicated identity RPC described
+  above, not the older preview fallback.
+
+### Order write inventory and step 3 item
+
+The current application source has two direct `public.orders` write sites,
+centralized in `src/lib/syncService.ts`. This inventory distinguishes actual
+Postgres writes from in-memory state and historical drafts:
+
+| Screen / entry point | Function chain and current behavior |
+| --- | --- |
+| `Book` — instant or scheduled booking | `createOrder` → `broadcastNewOrder` → `saveOrderToDatabase` → `orderToRow` **upserts** a new `status='pending'`, `rider_id=NULL`, `rider_name=NULL` row. The creation path now refuses assigned or non-pending orders; it is not an acceptance path. The broadcast still precedes the background upsert. |
+| `Book` — cancel searching | `cancelOrder` → `broadcastOrderCancelled` → `updateOrderInDatabase` directly writes `status='cancelled'` and a reason. The pending check is local, not an atomic server authorization/transition check. |
+| `RiderDashboard` — Mark Picked Up / Start Delivery / Mark Delivered (including navigation view) | `handleStatusUpdate` → `updateOrderStatus` → `broadcastOrderStatus` → `updateOrderInDatabase` directly writes `picked_up`, `in_transit`, or `delivered`. The shared updater can also be called with other non-`accepted` statuses. It does not enforce rider ownership or transition order server-side. The local/broadcast pickup and delivery timestamps are not persisted by this update payload. |
+| `RiderDashboard` — Accept, and legacy `acceptOrder` store entry point | Both call `acceptOrderSecure` → `requestSecureOrderAcceptance` → **`accept_delivery_order`**. The database selects the rider and writes `rider_id`, `rider_name`, `status='accepted'` and the acceptance timestamp. The client waits for the confirmed row before changing local state, notifying or broadcasting. `broadcastOrderAccepted` does not write the database. The generic updater and creation upsert now reject client-selected assignments/accepted status. |
+| App-wide expiry sweep | `App` calls `sweepExpiredOrders`; it changes expired pending orders to `cancelled` **only in local state**, without a database update or cancellation broadcast. This is not a persistent cancellation. |
+| Incoming Realtime/local broadcasts and fetches | `handleIncomingSyncEvent`, `applyRemoteOrderAccepted`, `applyRemoteStatus`, `applyRemoteCancel`, `applyRemoteOrder`, `mergeRemoteOrders`, and `__applyServerOrder` change **local state only**. Accepted broadcasts can still be forged; these handlers are not server authorization. |
+| Other order updates | `broadcastRiderLocation` and `broadcastDispatchExpanded` also call `updateOrderInDatabase`, but write `rider_location` or `dispatched_to`, not assignment/status. `MyOrders`, `Track`, and the manager order screens display data; they do not directly write these fields. The old service-role `api/orders.js` is disabled (410). The similarly named acceptance SQL in `supabase/drafts/` is historical, not another rollout step. |
+
+**Step 3:** retain the non-acceptance lifecycle paths above for now, as requested;
+replace them later with authorized, atomic creation/cancellation/pickup/transit/
+delivery operations, fix the background-upsert/broadcast race and timestamp
+persistence, reconcile auto-cancellation, and secure broadcasts and RLS. Until
+then direct cancellation/status writes remain permissive and can race acceptance.
+The proposed database trigger rejects client assignment and transition to
+`accepted` (and advances on an unassigned order), but does not secure the rest of
+the order lifecycle or trusted owner/service code. None of these protections
+exists live until a separately authorized deployment.
 
 ### Retention conflict — release blocker
 
@@ -142,9 +216,9 @@ retention and error monitoring also need a documented recovery/deletion plan.
   or profile-less identity does **not** have "no data access". Triggers block
   the specific role/approval and assignment mutations above, not arbitrary
   reads/deletes, contact changes, an approved rider's availability, other order
-  tampering, or forged broadcasts. The current `is_manager()` trusts provider
-  account metadata rather than proving the current session used Google; the
-  stricter evidence RPC separately checks a verified Google OAuth session.
+  tampering, or forged broadcasts. The existing `is_manager()` still trusts
+  provider account metadata; this migration's rider/evidence guard uses the
+  separate support-account AMR check described above, not that old helper.
 - Initial Google-to-legacy-rider binding and the acceptance RPC still depend on
   a publicly mutable legacy email. A malicious edit before binding can transfer
   access or satisfy acceptance. The new private binding prevents *subsequent*
@@ -175,9 +249,9 @@ retention and error monitoring also need a documented recovery/deletion plan.
 - Google OAuth can create an Auth identity before callback; if begin succeeds,
   an incomplete app profile also exists until onboarding completes. Signing in
   again with the same role can resume it; sign-out does not delete the Auth
-  identity. Direct contact signup remains unverified. Direct signup, Google
-  onboarding, private verification and acceptance fail closed if their RPCs are
-  absent, so coordinate release and any authorized SQL rollout.
+  identity. Direct contact signup remains unverified. Manager sign-in, direct
+  signup, Google onboarding, private verification and acceptance fail closed if
+  their RPCs are absent, so coordinate release and any authorized SQL rollout.
 - No preview or production tests were run as requested. Local automated tests
   are mocks and isolated PGlite only; real Auth/Storage and owner-approved
   integration testing remain required after the owner separately authorizes a
@@ -205,9 +279,10 @@ therefore **do not verify ownership of an email or phone**. They are not safe
 to deploy as an authentication solution: verified identity, abuse/rate-limit
 controls, and the complete policy and client migration need separate review.
 Likewise, current contact-only sign-in, public data policies, local state, and
-broadcasts do not constitute authorization. A person who knows a contact can
-still impersonate an existing account, including a manager or approved rider.
-This PR does not fix that pre-existing vulnerability. The earlier draft
+broadcasts do not constitute authorization. Historically a person who knew a
+contact could impersonate a manager or approved rider. The coordinated
+revision above removes contact-only manager login, but contact-only rider/customer
+impersonation and the permissive policies remain. The earlier draft
 prevented app-profile creation during Google sign-in; that behavior has been
 **superseded** by the owner-approved pre-onboarding creation described above.
 The provider can still create an Auth identity before the app performs its

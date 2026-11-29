@@ -104,3 +104,11 @@ test('offline or mismatched Auth sessions cannot send an acceptance RPC', async 
   await assert.rejects(useOrderStore.getState().acceptOrderSecure('order'), /Sign in with Google/);
   assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'broadcast'));
 });
+
+test('the generic status setter cannot optimistically accept or assign an order', () => {
+  authState = { user: rider('approved'), allUsers: [rider('approved')] };
+  useOrderStore.getState().updateOrderStatus('order', 'accepted');
+  assert.equal(useOrderStore.getState().orders[0].status, 'pending');
+  assert.equal(useOrderStore.getState().orders[0].riderId, undefined);
+  assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'broadcast'));
+});

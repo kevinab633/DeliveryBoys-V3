@@ -33,7 +33,7 @@ export default function RiderVerificationEvidence({ rider, dk }: { rider: RiderP
   const title = cn('mb-3 font-bold', dk ? 'text-white' : 'text-gray-900');
   return <>
     {state.status === 'error' && <div role="alert" className="mb-4 flex flex-wrap items-center gap-2 text-sm text-warning">
-      <span>Private documents require a verified manager Google sign-in.</span>
+      <span>Private documents require a verified support manager sign-in.</span>
       <button type="button" onClick={() => setRefresh(value => value + 1)} className="font-bold text-brand">Try again</button>
     </div>}
     <div className="grid gap-5 md:grid-cols-3">

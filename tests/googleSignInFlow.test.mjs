@@ -180,10 +180,10 @@ test('support Google email without a customer row is signed out and never create
   assert.match(app, /user\?\.role === 'customer' \? <\>\{children\}/);
 });
 
-test('missing manager, unverified Google, lookup errors and failed creation do not leave an app session', async () => {
-  session = google('missing-manager@example.test');
-  assert.equal((await callback('manager')).state, 'no-account');
-  assert.equal(session, null); assert.equal(profiles.length, 0); assert.ok(!calls.some(c => c[0] === 'rpc'));
+test('generic Google sign-in rejects manager use, unverified Google, lookup errors and failed creation', async () => {
+  session = google('support.deliveryboysgh@gmail.com');
+  await assert.rejects(callback('manager'), /verified manager sign-in/);
+  assert.equal(session, null); assert.equal(profiles.length, 0); assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'lookup'));
   calls.length = 0; session = { ...google('no@example.test'), email_confirmed_at: null };
   await assert.rejects(callback('customer'), /did not complete/);
   assert.ok(!calls.some(c => c[0] === 'rpc')); assert.equal(session, null);

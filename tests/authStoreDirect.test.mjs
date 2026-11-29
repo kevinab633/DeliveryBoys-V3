@@ -261,3 +261,17 @@ test('refresh invalidates missing or role-changed saved profiles and cannot undo
   assert.equal(await refresh, null);
   assert.equal(useAuthStore.getState().user, null);
 });
+
+test('legacy contact and local OTP paths cannot open or create a manager session', async () => {
+  const manager = customer({ id: 'manager', role: 'manager', email: 'support.deliveryboysgh@gmail.com' });
+  api.findByContact = async () => { calls.push(['unexpected manager lookup']); return manager; };
+  assert.equal(await useAuthStore.getState().loginDirect(manager.email, 'manager'), false);
+  assert.equal(useAuthStore.getState().user, null);
+  assert.deepEqual(calls, []);
+  assert.throws(() => useAuthStore.getState().login(manager.email, 'manager'), /verified manager/);
+  assert.throws(() => useAuthStore.getState().signup({ name: 'X', email: manager.email, role: 'manager' }), /verified manager/);
+  useAuthStore.setState({ otpPending: { contact: manager.email, otp: '123456', role: 'manager', method: 'email' } });
+  assert.equal(useAuthStore.getState().verifyOTP('123456'), false);
+  assert.equal(useAuthStore.getState().user, null);
+  assert.equal(useAuthStore.getState().otpPending, null);
+});

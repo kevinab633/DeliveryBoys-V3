@@ -94,7 +94,7 @@ export default function ManagerDashboard() {
       showToast({ title: 'Rider review saved', message: `The rider is now ${decision}.`, type: 'success' });
     } catch (err) {
       console.warn('[ManagerDashboard] Rider review failed:', err);
-      showToast({ title: 'Review not confirmed', message: err instanceof Error ? err.message : 'Refresh the rider and review the latest documents. Also check onboarding and your manager Google sign-in.', type: 'error' });
+      showToast({ title: 'Review not confirmed', message: err instanceof Error ? err.message : 'Refresh the rider and review the latest documents. Also check onboarding and your verified manager sign-in.', type: 'error' });
     } finally { setReviewingRider(false); }
   };
 

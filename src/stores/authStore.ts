@@ -4,6 +4,7 @@ import { User, RiderProfile, UserRole, VehicleType } from '../lib/types';
 import { generateId, generateOTP, nameFromEmail } from '../lib/utils';
 import { usersApi } from '../lib/usersApi';
 import { isApprovedRider } from '../lib/riderAccess';
+import { MANAGER_EMAIL, resolveManagerIdentity, signInManagerWithPassword } from '../lib/managerAuth';
 import type { VerificationFiles } from '../lib/riderVerification';
 import supabase from '../lib/supabase';
 import { useThemeStore } from './themeStore';
@@ -26,6 +27,9 @@ interface AuthStore {
   // These sign the user in immediately with no verification step.
   /** Returns false when no account matches; nothing is created then. */
   loginDirect: (emailOrPhone: string, role: UserRole, expectedProfileId?: string) => Promise<boolean>;
+  /** Open only the server-confirmed support manager, never a contact lookup. */
+  openManagerSession: () => Promise<void>;
+  loginManagerWithPassword: (email: string, password: string) => Promise<void>;
   signupDirect: (data: { name: string; email?: string; phone?: string; role: UserRole }) => Promise<void>;
   signupRiderDirect: (data: { name: string; email?: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
   signupGoogleCustomer: (data: { name: string; phone?: string }) => Promise<void>;
@@ -76,6 +80,52 @@ const DEMO_RIDERS: RiderProfile[] = [
 
 // Prevent an older async sign-in/refresh from reviving a replaced session.
 let authGeneration = 0;
+
+async function openManagerProfile(generation: number) {
+  const identity = await resolveManagerIdentity(supabase);
+  const profile = await usersApi.fetchById(identity.appUserId);
+  if (!profile || profile.role !== 'manager' || profile.onboardingComplete === false ||
+      profile.email?.trim().toLowerCase() !== MANAGER_EMAIL) {
+    throw new Error('Manager profile could not be confirmed. Ask an administrator to review it.');
+  }
+  if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
+  useAuthStore.setState(s => ({
+    user: profile, allUsers: [...s.allUsers.filter(u => u.id !== profile.id), profile], otpPending: null,
+  }));
+}
+
+async function managerSignInAttempt(passwordCredentials?: { email: string; password: string }) {
+  // Reject the wrong address before ending an existing app/Auth session.
+  if (passwordCredentials && passwordCredentials.email.trim().toLowerCase() !== MANAGER_EMAIL) {
+    throw new Error(`Manager access requires a verified sign-in for ${MANAGER_EMAIL}.`);
+  }
+  if (passwordCredentials && !passwordCredentials.password) throw new Error('Enter your manager account password.');
+  const generation = ++authGeneration;
+  useAuthStore.setState({ user: null, otpPending: null });
+  try {
+    if (passwordCredentials) {
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) throw error;
+      if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
+      await signInManagerWithPassword(supabase, passwordCredentials.email, passwordCredentials.password);
+    }
+    if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
+    await openManagerProfile(generation);
+  } catch (err) {
+    // A failed or unauthorized manager attempt must not leave its Auth session
+    // available for a later manager action. Do not clear a newer app session.
+    if (authGeneration === generation) {
+      useAuthStore.setState({ user: null, otpPending: null });
+      try {
+        const { error } = await supabase.auth.signOut({ scope: 'local' });
+        if (error) throw error;
+      } catch {
+        throw new Error('Could not end the unsuccessful manager session. Please try again.');
+      }
+    }
+    throw err;
+  }
+}
 
 async function saveRiderReview(riderId: string, decision: 'approved' | 'rejected' | 'suspended', snapshot?: { photoUrl?: string }) {
   const state = useAuthStore.getState();
@@ -128,10 +178,15 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     const current = get().user;
     const generation = authGeneration;
     if (!current) return null;
+    if (current.role === 'manager') {
+      const identity = await resolveManagerIdentity(supabase);
+      if (identity.appUserId !== current.id) throw new Error('Manager session could not be confirmed.');
+    }
     const profile = await usersApi.fetchById(current.id);
     // Do not resurrect a logged-out/replaced session after an async request.
     if (authGeneration !== generation || get().user?.id !== current.id) return null;
-    if (!profile || profile.role !== current.role || profile.onboardingComplete === false) {
+    if (!profile || profile.role !== current.role || profile.onboardingComplete === false ||
+        (current.role === 'manager' && profile.email?.trim().toLowerCase() !== MANAGER_EMAIL)) {
       set({ user: null, otpPending: null });
       return null;
     }
@@ -143,6 +198,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   },
 
   login: (emailOrPhone, role) => {
+    if (role === 'manager') throw new Error('Use the verified manager sign-in page.');
     const otp = generateOTP();
     const method = emailOrPhone.includes('@') ? 'email' : 'phone';
     set({ otpPending: { contact: emailOrPhone, otp, role, method } });
@@ -153,6 +209,10 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   verifyOTP: (code) => {
     const { otpPending, allUsers } = get();
     if (!otpPending || otpPending.otp !== code) return false;
+    if (otpPending.role === 'manager') {
+      set({ otpPending: null });
+      return false;
+    }
     // Find or create user
     let user = allUsers.find(u => {
       if (otpPending.method === 'email') return u.email === otpPending.contact && u.role === otpPending.role;
@@ -180,6 +240,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   loginDirect: async (emailOrPhone, role, expectedProfileId) => {
     const generation = ++authGeneration;
     set({ user: null, otpPending: null });
+    if (role === 'manager') return false;
     const contact = emailOrPhone.trim();
     const method = contact.includes('@') ? 'email' : 'phone';
     let user = await usersApi.findByContact(contact, method, role);
@@ -216,6 +277,9 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     return true;
   },
 
+  openManagerSession: () => managerSignInAttempt(),
+  loginManagerWithPassword: (email, password) => managerSignInAttempt({ email, password }),
+
   signupDirect: async (data) => {
     if (data.role !== 'customer') throw new Error('Use the appropriate sign-up flow for this account.');
     const generation = ++authGeneration;
@@ -249,6 +313,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   },
 
   signup: (data) => {
+    if (data.role === 'manager') throw new Error('Use the verified manager sign-in page.');
     const otp = generateOTP();
     const contact = data.email || data.phone || '';
     const method = data.email ? 'email' : 'phone';
@@ -306,7 +371,7 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
 
   logout: () => {
     get().clearAppSession();
-    // Also end the Google session, so the next visit does not sign straight back in.
+    // End the verified Auth session too, so the next visit must sign in again.
     void supabase.auth.signOut();
   },
 

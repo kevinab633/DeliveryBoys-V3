@@ -1,6 +1,7 @@
 -- One coordinated deployment step for PR #8. NOT APPLIED BY THIS PR.
--- Prerequisites: public.users/auth_user_id, public.is_manager(), auth.uid(),
--- auth.jwt(), auth.users, auth.identities and public.orders as in step 1.
+-- Prerequisites: public.users/auth_user_id, auth.uid(), auth.jwt(), auth.users,
+-- auth.identities and public.orders as in step 1. The legacy public.is_manager()
+-- is left unchanged; this migration's own guard does not use it.
 -- Run as the trusted database owner after reviewing docs/signin-rider-review.md.
 -- Existing policies and historical rows are not dropped or deleted here.
 -- This is not a substitute for step 3's identity, RLS and service-API work.
@@ -392,13 +393,25 @@ returns boolean language sql stable set search_path = pg_catalog as $$
   select auth.uid() is not null and exists(select 1 from auth.users a
     where a.id = auth.uid() and a.email_confirmed_at is not null and nullif(trim(a.email), '') is not null);
 $$;
+-- Account provider metadata describes linked identities, not necessarily the
+-- method used by this session. Check the signed AMR and the confirmed Auth
+-- email instead. Supabase's generic OAuth AMR does not name the provider: fail
+-- closed while any other OAuth/SSO identity is linked to the support account.
+-- An old OAuth token issued before an identity was unlinked remains a rollout
+-- limitation; see the handoff. Password AMR proves the account's password, not
+-- whether the login identifier was its email or a linked phone number.
 create or replace function deliveryboys_rider_guard.verified_manager()
 returns boolean language sql stable set search_path = pg_catalog as $$
-  select deliveryboys_rider_guard.has_verified_email() and coalesce(public.is_manager(), false)
-    and coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
+  select deliveryboys_rider_guard.has_verified_email()
     and exists(select 1 from auth.users a where a.id = auth.uid()
       and lower(trim(a.email)) = 'support.deliveryboysgh@gmail.com')
-    and exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'google');
+    and (
+      coalesce(auth.jwt()->'amr' @> '[{"method":"password"}]'::jsonb, false)
+      or (coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
+        and exists(select 1 from auth.identities i where i.user_id = auth.uid() and i.provider = 'google')
+        and not exists(select 1 from auth.identities i where i.user_id = auth.uid()
+          and (i.provider is null or i.provider not in ('google', 'email', 'phone'))))
+    );
 $$;
 create or replace function deliveryboys_rider_guard.verified_rider_id()
 returns text language sql stable set search_path = pg_catalog as $$
@@ -416,6 +429,18 @@ $$;
 revoke all on function deliveryboys_rider_guard.has_verified_email() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.verified_manager() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.verified_rider_id() from public, anon, authenticated;
+
+-- The user trigger is intentionally invoker-security so its owner checks for
+-- the narrow registration/transition exceptions remain meaningful. This
+-- definer wrapper gives it only a boolean, without granting clients access to
+-- auth.users, auth.identities, or the private schema. Anon/service-role writes
+-- still evaluate false unless they carry a qualifying authenticated session.
+create or replace function public.deliveryboys_is_verified_manager()
+returns boolean language sql stable security definer set search_path = pg_catalog as $$
+  select coalesce(deliveryboys_rider_guard.verified_manager(), false);
+$$;
+revoke all on function public.deliveryboys_is_verified_manager() from public, anon, authenticated;
+grant execute on function public.deliveryboys_is_verified_manager() to public;
 
 -- These boolean helpers are public only so restrictive storage RLS policies
 -- also work for anonymous and other roles. Unverified callers always get false.
@@ -489,7 +514,7 @@ begin
 end;
 $$;
 
--- Only the submitting identity or a verified Google manager can discover
+-- Only the submitting identity or the verified support manager can discover
 -- current private evidence paths. Signed URLs are short-lived bearer tokens;
 -- they are never stored on public.users or in the persisted app session.
 create or replace function public.rider_verification_documents(p_rider_id text)
@@ -509,13 +534,31 @@ begin
 end;
 $$;
 
--- Compatibility for the optional verified preview when the older identity
--- foundation draft's my_deliveryboys_identities RPC is not installed. This
--- never creates or links a manager and requires the existing step-1 link.
+-- Retain the earlier step-1 compatibility RPC for clients that already use it.
+-- It never creates or links a manager and still requires the existing link.
+-- The current manager screen instead uses my_manager_identity below.
 create or replace function public.my_step1_manager_identity()
 returns table(app_user_id text, app_role text) language sql stable security definer set search_path = pg_catalog as $$
   select u.id, 'manager'::text from public.users u
     where u.auth_user_id = auth.uid() and u.role = 'manager' and deliveryboys_rider_guard.verified_manager();
+$$;
+
+-- Dashboard login resolves exactly one existing support manager profile after
+-- verifying the session. It never creates or links a profile, never chooses
+-- among duplicates, and will not open a row linked to a different Auth user.
+-- An unlinked row is permitted because the support Auth email itself, not the
+-- mutable public profile email, establishes manager authority.
+create or replace function public.my_manager_identity()
+returns table(app_user_id text, auth_user_id uuid) language sql stable security definer set search_path = pg_catalog as $$
+  with candidates as (
+    select u.id, u.auth_user_id, u.onboarding_completed from public.users u
+    where u.role = 'manager' and lower(trim(u.email)) = 'support.deliveryboysgh@gmail.com'
+  )
+  select c.id, auth.uid() from candidates c
+    where deliveryboys_rider_guard.verified_manager()
+      and (select count(*) from candidates) = 1
+      and c.onboarding_completed
+      and (c.auth_user_id is null or c.auth_user_id = auth.uid());
 $$;
 
 -- This RPC intentionally serves only the small, separately chosen public-facing
@@ -650,11 +693,13 @@ $$;
 revoke all on function public.prepare_rider_verification(text) from public, anon, authenticated;
 revoke all on function public.rider_verification_documents(text) from public, anon, authenticated;
 revoke all on function public.my_step1_manager_identity() from public, anon, authenticated;
+revoke all on function public.my_manager_identity() from public, anon, authenticated;
 revoke all on function public.rider_public_profile_photo(text) from public, anon, authenticated;
 revoke all on function public.submit_rider_verification(text,text,text,text) from public, anon, authenticated;
 grant execute on function public.prepare_rider_verification(text) to authenticated;
 grant execute on function public.rider_verification_documents(text) to authenticated;
 grant execute on function public.my_step1_manager_identity() to authenticated;
+grant execute on function public.my_manager_identity() to authenticated;
 grant execute on function public.submit_rider_verification(text,text,text,text) to authenticated;
 grant execute on function public.rider_public_profile_photo(text) to anon, authenticated;
 
@@ -664,7 +709,7 @@ grant execute on function public.rider_public_profile_photo(text) to anon, authe
 create or replace function deliveryboys_rider_guard.guard_user_fields()
 returns trigger language plpgsql set search_path = pg_catalog as $$
 declare
-  v_manager boolean := auth.uid() is not null and coalesce(public.is_manager(), false);
+  v_manager boolean := public.deliveryboys_is_verified_manager();
   v_registration_owner name;
   v_transition_owner name;
   v_allowed boolean := false;
@@ -839,9 +884,11 @@ returns trigger language plpgsql set search_path = pg_catalog as $$
 declare v_assignment boolean; v_accept_owner name;
 begin
   if tg_op = 'INSERT' then
-    v_assignment := new.rider_id is not null or new.status in ('accepted', 'picked_up', 'in_transit', 'delivered');
+    v_assignment := new.rider_id is not null or new.rider_name is not null
+      or new.status in ('accepted', 'picked_up', 'in_transit', 'delivered');
   else
     v_assignment := new.rider_id is distinct from old.rider_id
+      or new.rider_name is distinct from old.rider_name
       or (new.status = 'accepted' and old.status is distinct from 'accepted')
       or (new.status in ('picked_up', 'in_transit', 'delivered') and
           (old.rider_id is null or old.status in ('pending', 'cancelled')));

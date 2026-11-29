@@ -159,6 +159,12 @@ export function rowToOrder(row: any): Order {
   };
 }
 
+// Creation is the only caller of the full-row upsert. Never use it to assign
+// a rider or persist an accepted/advanced order; acceptance has its own RPC.
+function isUnassignedPendingOrder(order: Order): boolean {
+  return order.status === 'pending' && !order.riderId && !order.riderName;
+}
+
 // Convert app Order object to database row payload
 export function orderToRow(order: Order): any {
   return {
@@ -305,6 +311,10 @@ export const syncService = {
    * Broadcast a newly created order to all online riders.
    */
   broadcastNewOrder(order: Order) {
+    if (!isUnassignedPendingOrder(order)) {
+      console.warn('[SyncService] Only new, unassigned pending orders can use the creation path.');
+      return;
+    }
     emitSyncEvent({
       type: 'ORDER_CREATED',
       senderId: CLIENT_ID,
@@ -341,6 +351,10 @@ export const syncService = {
    * Broadcast order status changes (picked_up, in_transit, delivered).
    */
   broadcastOrderStatus(orderId: string, status: OrderStatus, timestamp = Date.now()) {
+    if (status === 'accepted') {
+      console.warn('[SyncService] Accept orders through the server acceptance operation.');
+      return;
+    }
     emitSyncEvent({
       type: 'ORDER_STATUS_CHANGED',
       senderId: CLIENT_ID,
@@ -433,6 +447,10 @@ export const syncService = {
    * Persist order to Supabase Postgres table.
    */
   async saveOrderToDatabase(order: Order) {
+    if (!isUnassignedPendingOrder(order)) {
+      console.warn('[SyncService] Assignments must use the server acceptance operation.');
+      return;
+    }
     try {
       const row = orderToRow(order);
       const { error } = await supabase.from('orders').upsert(row);

@@ -55,3 +55,16 @@ test('manager reviews compare the observed photo/evidence revision, including le
   calls.length = 0; response = { data: null, error: null };
   await assert.rejects(usersApi.reviewRider('r', 'approved', 'rider-profile-photo:v1:stale'), /Refresh and review/);
 });
+
+test('a rejected rider is saved offline and returned only after a matching server decision', async () => {
+  calls.length = 0; response = { data: row('rejected', 'offline'), error: null };
+  const saved = await usersApi.reviewRider('r', 'rejected', undefined);
+  assert.equal(saved.status, 'rejected');
+  assert.equal(saved.availability, 'offline');
+  const patch = calls.find(c => c[0] === 'update')[1];
+  assert.equal(patch.status, 'rejected');
+  assert.equal(patch.availability, 'offline');
+  assert.ok(calls.some(c => c[0] === 'is' && c[1] === 'photo_url' && c[2] === null));
+  response = { data: null, error: null };
+  await assert.rejects(usersApi.reviewRider('r', 'rejected', undefined), /could not be confirmed/);
+});

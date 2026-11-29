@@ -130,7 +130,7 @@ test('legacy customer profile photos still render and private review fails close
   const rider = { ...user('pending'), photoUrl: 'https://legacy.test/photo.jpg', nationalIdUrl: 'https://legacy.test/id.jpg' };
   const renderer = await mount(React.createElement(RiderVerificationEvidence, { rider, dk: false }));
   try {
-    assert.match(text(renderer), /verified manager Google sign-in/); assert.match(text(renderer), /Legacy public link/);
+    assert.match(text(renderer), /verified support manager sign-in/); assert.match(text(renderer), /Legacy public link/);
     assert.ok(renderer.root.findAllByType('img').some(node => node.props.src === 'https://legacy.test/photo.jpg'));
     assert.ok(!text(renderer).includes('token=short'));
   } finally { await dispose(renderer); }

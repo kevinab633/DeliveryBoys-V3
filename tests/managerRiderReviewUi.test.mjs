@@ -13,7 +13,8 @@ const auth = {
   getRiders: () => [rider], getCustomers: () => [],
   loadUsers: async () => { calls.push(['refresh']); },
   approveRider: (id, snapshot) => { calls.push(['approve', id, snapshot]); return new Promise((resolve, reject) => { resolveReview = resolve; rejectReview = reject; }); },
-  rejectRider: async () => {}, suspendRider: async () => {}, confirmCommissionPayment: () => {},
+  rejectRider: (id, snapshot) => { calls.push(['reject', id, snapshot]); return new Promise((resolve, reject) => { resolveReview = resolve; rejectReview = reject; }); },
+  suspendRider: async () => {}, confirmCommissionPayment: () => {},
 };
 const authHook = selector => selector ? selector(auth) : auth;
 const orderHook = () => ({ orders: [], getTotalRevenue: () => 0 });
@@ -81,5 +82,18 @@ test('manager is not told a stale or failed review was saved', async () => {
     assert.equal(toasts.at(-1).title, 'Review not confirmed');
     assert.match(toasts.at(-1).message, /Refresh and review/);
     assert.equal(findButton(renderer, 'Approve').props.disabled, false);
+  } finally { await act(async () => renderer.unmount()); }
+});
+
+test('reject waits for the server confirmation and sends the displayed evidence revision', async () => {
+  const renderer = await mount();
+  try {
+    await act(async () => { findButton(renderer, 'Reject').props.onClick(); await Promise.resolve(); });
+    assert.deepEqual(calls.at(-1), ['reject', 'rider-1', { photoUrl: rider.photoUrl }]);
+    assert.equal(findButton(renderer, 'Reject').props.disabled, true);
+    assert.deepEqual(toasts, []);
+    await act(async () => { resolveReview(); await Promise.resolve(); });
+    assert.equal(toasts.at(-1).title, 'Rider review saved');
+    assert.match(toasts.at(-1).message, /rejected/);
   } finally { await act(async () => renderer.unmount()); }
 });
