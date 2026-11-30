@@ -51,6 +51,17 @@ test('after an email change the current Auth address receives a cross-browser re
   assert.equal(options.method, 'POST');
 });
 
+test('manager navigation survives the emailed redirect without accepting an arbitrary destination', async () => {
+  const h = harness();
+  await h.send({ ...request('support.deliveryboysgh@gmail.com', 'customer'), from: 'manager' });
+  await h.send({ ...request('someone@example.test', 'customer'), from: 'https://attacker.example' });
+  const redirects = h.calls.map(([raw]) => new URL(new URL(raw).searchParams.get('redirect_to')));
+  assert.equal(redirects[0].origin, 'https://delivery.example.test');
+  assert.equal(redirects[0].searchParams.get('from'), 'manager');
+  assert.equal(redirects[1].origin, 'https://delivery.example.test');
+  assert.equal(redirects[1].searchParams.has('from'), false);
+});
+
 test('the endpoint has no profile lookup, link-exchange or binding action', async () => {
   const h = harness();
   for (const action of ['lookup', 'provider', 'exchange', 'claim', 'bind']) {

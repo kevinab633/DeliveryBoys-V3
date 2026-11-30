@@ -35,6 +35,9 @@ export function createPasswordSetupHandler({ authUrl, authKey, allowedOrigin, fe
       // lets an owner open the mailed link in a different browser or device.
       const redirect = new URL('/auth/set-password', origin);
       redirect.searchParams.set('role', role);
+      // Navigation hint only: never accept a caller-supplied redirect URL or
+      // use this value to determine the account or authorize the reset.
+      if (body.from === 'manager') redirect.searchParams.set('from', 'manager');
       const url = new URL('/auth/v1/recover', base);
       url.searchParams.set('redirect_to', redirect.toString());
       await fetchImpl(url, {

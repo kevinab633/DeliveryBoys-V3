@@ -45,7 +45,10 @@ contact-only interfaces as a competing deployment path.
   uses a separate in-memory client. The recovery routes do not wait for app
   profile loading or session restoration. Refreshing or closing the reset page
   requires a new link. Previously issued browser-bound PKCE links are not
-  exchanged by this client; request a new link after updating.
+  exchanged by this client; request a new link after updating. The manager
+  recovery route carries an allowlisted navigation hint through the callback,
+  so even an invalid or expired link offers manager sign-in and a manager retry.
+  The hint does not identify or authorize the Auth account.
   A recovery session does not establish a profile binding or app session, and
   an unlinked profile remains held even if its Auth account resets a password.
 - Signed-in customers and riders can set or change their password from Profile.

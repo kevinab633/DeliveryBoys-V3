@@ -25,7 +25,8 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 export function RequestPasswordPage() {
   const role = useRole();
   const [params] = useSearchParams();
-  const signInPath = params.get('from') === 'manager' ? '/manager/login' : `/auth/login?role=${role}`;
+  const fromManager = params.get('from') === 'manager';
+  const signInPath = fromManager ? '/manager/login' : `/auth/login?role=${role}`;
   const [email, setEmail] = useState('');
   const [error, setError] = useState('');
   const [sent, setSent] = useState(false);
@@ -33,7 +34,7 @@ export function RequestPasswordPage() {
   const submit = async (e: FormEvent) => {
     e.preventDefault(); setBusy(true); setError('');
     try {
-      await requestPasswordSetup(email, role);
+      await requestPasswordSetup(email, role, fromManager);
       setSent(true);
     } catch (err) { setError(errorMessage(err)); }
     finally { setBusy(false); }
@@ -53,6 +54,9 @@ export function RequestPasswordPage() {
 
 export function SetPasswordPage() {
   const role = useRole();
+  const [params] = useSearchParams();
+  const fromManager = params.get('from') === 'manager';
+  const retryPath = `/auth/password?role=${role}${fromManager ? '&from=manager' : ''}`;
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [identity, setIdentity] = useState<PasswordSetupIdentity | null>(null);
@@ -119,8 +123,8 @@ export function SetPasswordPage() {
         {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
         <button disabled={busy} className={button}>{busy ? 'Saving…' : 'Save password'}</button>
       </form> : <p role={error ? 'alert' : 'status'} className={error ? 'text-sm text-red-500' : 'text-sm'}>{error || 'Checking your email link…'}</p>}
-    {!saved && !busy && (!identity || error) && <Link className="mt-4 block text-sm font-semibold text-brand" to={`/auth/password?role=${role}`}>Request another link</Link>}
-    <Link className="mt-4 block text-sm font-semibold text-brand" to={identity?.email.trim().toLowerCase() === 'support.deliveryboysgh@gmail.com' ? '/manager/login' : `/auth/login?role=${role}`}>Go to sign in</Link>
+    {!saved && !busy && (!identity || error) && <Link className="mt-4 block text-sm font-semibold text-brand" to={retryPath}>Request another link</Link>}
+    <Link className="mt-4 block text-sm font-semibold text-brand" to={fromManager || identity?.email.trim().toLowerCase() === 'support.deliveryboysgh@gmail.com' ? '/manager/login' : `/auth/login?role=${role}`}>Go to sign in</Link>
   </Panel>;
 }
 

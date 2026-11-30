@@ -24,6 +24,14 @@ test('the recovery fragment is captured and removed at module startup, then cons
   assert.equal(module.takePasswordRecoveryCallback(), null);
 });
 
+test('fragment scrubbing retains only the manager navigation hint, not arbitrary destinations', async () => {
+  const b = browser('/auth/set-password?role=customer&from=manager&next=https://attacker.example#type=recovery&access_token=access&refresh_token=refresh');
+  const module = await import('../src/lib/passwordRecoveryCallback.ts?manager');
+  assert.equal(b.location.hash, '');
+  assert.equal(b.location.search, '?role=customer&from=manager');
+  assert.deepEqual(module.takePasswordRecoveryCallback(), { type: 'recovery', accessToken: 'access', refreshToken: 'refresh' });
+});
+
 test('old browser-bound PKCE links are discarded, including their local verifier', async () => {
   const flow = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const b = browser(`/auth/set-password?role=customer&flow=${flow}&code=old-code`);

@@ -94,13 +94,13 @@ const linkError = 'This link could not be verified. Request a new link or contac
 
 /** Request the same public response for every valid email. Supabase Auth sends
  * recovery mail by account email, independently of any application profile. */
-export async function requestPasswordSetup(email: string, role: DeliveryRole): Promise<void> {
+export async function requestPasswordSetup(email: string, role: DeliveryRole, fromManager = false): Promise<void> {
   const address = email.trim().toLowerCase();
   if (address.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(address)) throw new Error('Enter a valid email address.');
   try {
     const response = await fetch('/api/password-setup', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'request', email: address, role }),
+      body: JSON.stringify({ action: 'request', email: address, role, ...(fromManager ? { from: 'manager' } : {}) }),
     });
     const payload = await response.json();
     if (!response.ok || typeof payload?.message !== 'string') throw new Error('Unavailable');

@@ -185,12 +185,29 @@ test('manager recovery returns to the manager login without restricting the Auth
     assert.equal(r.root.findByProps({ href: '/manager/login' }).children.join(''), 'Back to sign in');
     await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'support.deliveryboysgh@gmail.com');
     await submit(r);
-    assert.deepEqual(calls.find(c => c[0] === 'fetch')[2], { action: 'request', email: 'support.deliveryboysgh@gmail.com', role: 'customer' });
+    assert.deepEqual(calls.find(c => c[0] === 'fetch')[2], { action: 'request', email: 'support.deliveryboysgh@gmail.com', role: 'customer', from: 'manager' });
   } finally { await dispose(r); }
   recoveryEmail = 'support.deliveryboysgh@gmail.com';
-  const callback = await mount(recoveryCallback('customer'));
-  try { assert.equal(callback.root.findByProps({ href: '/manager/login' }).children.join(''), 'Go to sign in'); }
-  finally { await dispose(callback); }
+  const callback = await mount('/auth/set-password?role=customer&from=manager#type=recovery&access_token=temporary-access&refresh_token=temporary-refresh');
+  try {
+    assert.equal(callback.root.findByProps({ href: '/manager/login' }).children.join(''), 'Go to sign in');
+    assert.equal(location.search, '?role=customer&from=manager');
+  } finally { await dispose(callback); }
+});
+
+test('invalid or expired manager recovery links keep manager sign-in and retry navigation', async () => {
+  for (const path of [
+    '/auth/set-password?role=customer&from=manager',
+    '/auth/set-password?role=customer&from=manager#type=signup&access_token=x&refresh_token=y',
+  ]) {
+    const r = await mount(path);
+    try {
+      assert.match(text(r), /could not be verified/);
+      assert.equal(r.root.findByProps({ href: '/manager/login' }).children.join(''), 'Go to sign in');
+      assert.equal(r.root.findByProps({ href: '/auth/password?role=customer&from=manager' }).children.join(''), 'Request another link');
+      assert.equal(calls.some(c => c[0] === 'updateUser'), false);
+    } finally { await dispose(r); }
+  }
 });
 
 test('changed-email recovery works across browsers without replacing the app session or binding a profile', async () => {

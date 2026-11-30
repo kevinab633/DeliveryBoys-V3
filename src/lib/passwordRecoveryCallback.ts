@@ -18,7 +18,11 @@ function capture(): void {
   const values = new URLSearchParams(fragment.startsWith('#') ? fragment.slice(1) : fragment);
   captured = { type: values.get('type'), accessToken: values.get('access_token'), refreshToken: values.get('refresh_token') };
   const role = query.get('role') === 'rider' ? 'rider' : 'customer';
-  window.history.replaceState(window.history.state, '', `${window.location.pathname}?role=${role}`);
+  const safeQuery = new URLSearchParams({ role });
+  // This hint only selects a local sign-in link; never preserve arbitrary
+  // return destinations or use it to decide which account is being reset.
+  if (query.get('from') === 'manager') safeQuery.set('from', 'manager');
+  window.history.replaceState(window.history.state, '', `${window.location.pathname}?${safeQuery}`);
 }
 
 capture();
