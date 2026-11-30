@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { guardedPasswordSignIn } from './emailPasswordAuth.ts';
 
 export const MANAGER_EMAIL = 'support.deliveryboysgh@gmail.com';
 const MANAGER_REQUIRED = `Manager access requires a verified sign-in for ${MANAGER_EMAIL}.`;
@@ -33,9 +34,10 @@ export async function resolveManagerIdentity(client: SupabaseClient): Promise<{ 
 
 /** The manager form offers password login only for the fixed support account.
  * The server-side manager check remains authoritative after this succeeds. */
-export async function signInManagerWithPassword(client: SupabaseClient, email: string, password: string): Promise<void> {
+export async function signInManagerWithPassword(
+  client: SupabaseClient, email: string, password: string, beforeSession?: () => void, afterSession?: (accessToken: string) => void,
+): Promise<void> {
   if (email.trim().toLowerCase() !== MANAGER_EMAIL) throw new Error(MANAGER_REQUIRED);
   if (!password) throw new Error('Enter your manager account password.');
-  const { error } = await client.auth.signInWithPassword({ email: MANAGER_EMAIL, password });
-  if (error) throw new Error('Email or password sign-in failed. Check your credentials and try again.');
+  await guardedPasswordSignIn(client, MANAGER_EMAIL, password, beforeSession, afterSession);
 }

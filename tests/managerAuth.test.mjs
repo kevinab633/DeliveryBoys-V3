@@ -10,7 +10,7 @@ function clientFor() {
   const client = {
     auth: {
       getUser: async () => { calls.push(['getUser']); return { data: { user: current }, error: null }; },
-      signInWithPassword: async credentials => { calls.push(['password', credentials]); return { error: null }; },
+      setSession: async tokens => { calls.push(['session', tokens]); return { data: {}, error: null }; },
     },
     rpc: async name => { calls.push(['rpc', name]); return result; },
   };
@@ -57,19 +57,25 @@ test('a session change during manager verification never opens the earlier ident
   await assert.rejects(resolveManagerIdentity(client), /sign-in changed/);
 });
 
-test('password login sends only the fixed support email and never accepts another address', async () => {
+test('manager password login uses the guarded endpoint and accepts only the fixed support email', async () => {
   const { client, calls } = clientFor();
   const password = crypto.randomUUID();
-  await signInManagerWithPassword(client, ` ${MANAGER_EMAIL.toUpperCase()} `, password);
-  assert.deepEqual(calls, [['password', { email: MANAGER_EMAIL, password }]]);
-  calls.length = 0;
-  await assert.rejects(signInManagerWithPassword(client, 'other@example.test', password), /verified sign-in/);
-  await assert.rejects(signInManagerWithPassword(client, MANAGER_EMAIL, ''), /password/);
-  assert.deepEqual(calls, []);
-  client.auth.signInWithPassword = async () => ({ error: { message: `bad ${password}` } });
-  await assert.rejects(signInManagerWithPassword(client, MANAGER_EMAIL, password), error => {
-    assert.match(error.message, /sign-in failed/);
-    assert.ok(!error.message.includes(password));
-    return true;
-  });
+  const oldFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, options) => {
+      calls.push(['password', url, JSON.parse(options.body)]);
+      return { ok: true, status: 200, async json() { return { access_token: 'access', refresh_token: 'refresh' }; } };
+    };
+    await signInManagerWithPassword(client, ` ${MANAGER_EMAIL.toUpperCase()} `, password);
+    assert.deepEqual(calls, [['password', '/api/password-signin', { email: MANAGER_EMAIL, password }],
+      ['session', { access_token: 'access', refresh_token: 'refresh' }]]);
+    calls.length = 0;
+    await assert.rejects(signInManagerWithPassword(client, 'other@example.test', password), /verified sign-in/);
+    await assert.rejects(signInManagerWithPassword(client, MANAGER_EMAIL, ''), /password/);
+    assert.deepEqual(calls, []);
+    globalThis.fetch = async () => ({ ok: false, status: 401, async json() { return { message: `bad ${password}` }; } });
+    await assert.rejects(signInManagerWithPassword(client, MANAGER_EMAIL, password), error => {
+      assert.match(error.message, /sign-in failed/); assert.ok(!error.message.includes(password)); return true;
+    });
+  } finally { globalThis.fetch = oldFetch; }
 });

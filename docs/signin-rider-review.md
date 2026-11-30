@@ -3,8 +3,9 @@
 ## Status and scope
 
 **This PR is for review only. No SQL, Auth, Storage or policy changes were
-applied; no preview or production functional tests were run. Do not merge,
-deploy or apply without separate owner approval.** The one coordinated SQL file
+applied; no preview or production functional tests were run. A branch push may
+create an automated preview, but it is not being tested. Do not merge, promote
+or apply without separate owner approval.** The one coordinated SQL file
 is [`supabase/migrations/20261130000300_rider_server_guard.sql`](../supabase/migrations/20261130000300_rider_server_guard.sql).
 It is under `migrations/`, where automation could apply it on a merge or deploy;
 keep automation disabled until a separately approved rollout. The rollback and
@@ -33,24 +34,37 @@ contact-only interfaces as a competing deployment path.
   There is no claim, attestation, ownership-review or release operation in
   this PR. A profile with no email, including a phone-only profile, remains on
   hold; phone is not a sign-in identifier. No profile is deleted.
-- Already-linked customer/rider profiles can request a recovery link at
-  `/auth/password?role=customer|rider`. The public request response is generic;
-  only a server-only lookup can decide whether to send a link, and it requires
-  exactly one matching, already-confirmed Auth email. The user opens it in the
-  requesting browser, sets a password and signs in normally. The recovery
-  session cannot claim or bind a profile. Before issuing mail, the
-  trusted server records a private continuity pin for the already-linked role,
-  email, Auth ID and profile ID. If mail delivery or password update fails,
-  the pin remains and another link can be requested for that exact tuple;
-  replacing any part of it fails closed. This is not an ownership attestation
-  or a new profile binding. Pins are retained even after success or row deletion,
-  with no release operation in this PR; legitimate later email, Auth or profile
-  changes therefore block recovery until a separately approved solution exists.
-  A separate in-memory recovery client prevents a sign-in in another browser
-  tab from changing the target login. The recheck and Auth password update are
-  not one atomic transaction; a concurrent Auth/profile change between them
-  is not locked. Refreshing or closing the setup page requires a new link. The
-  link session is not a delivery or manager session.
+- Forgotten-password recovery at `/auth/password?role=customer|rider` asks
+  Supabase Auth to send mail to the entered **current Auth email**, independently
+  of application profiles, roles, earlier logins and prior email addresses. It
+  does not create a pin or consult a profile; the generic response does not
+  confirm that an account exists or that mail was delivered. The new links are
+  designed to open in another browser or device; hosted behavior is unverified.
+  Auth's implicit recovery redirect carries bearer tokens in the URL fragment;
+  the app captures and removes it before loading the rest of the app, then
+  uses a separate in-memory client. The recovery routes do not wait for app
+  profile loading or session restoration. Refreshing or closing the reset page
+  requires a new link. Previously issued browser-bound PKCE links are not
+  exchanged by this client; request a new link after updating.
+  A recovery session does not establish a profile binding or app session, and
+  an unlinked profile remains held even if its Auth account resets a password.
+- Signed-in customers and riders can set or change their password from Profile.
+  The app verifies the role-specific profile and fixes the Auth access token
+  before making the update, so a later tab switch cannot redirect the update
+  to a different user. Current-password, MFA, strength and reauthentication
+  rules are enforced by the hosted Auth configuration, not by profile pins.
+  The current-password field is optional because a Google-only account may set
+  its first password; if the deployment requires a current password, Auth
+  validates it. A fresh sign-in or additional verification may be required.
+- After an actual failed password attempt, a verified Google-only Auth account
+  with no encrypted password and no other identity receives exactly **This
+  account uses Google. Sign in with Google.** This intentionally reveals
+  provider status, which the owner explicitly accepted. The sign-in endpoint
+  reserves per-email, signed browser-device and IP limits before calling Auth;
+  only the trusted server can use the two-phase guard, and there is no public
+  provider-only lookup action. The same guarded endpoint serves the fixed
+  support manager password login.
+
 - This hold applies to **application profiles**, not the separate Supabase
   Auth account. Normal signup or Google may create or auto-link an Auth account
   before the app rejects a held profile. No Auth table trigger, including an
@@ -142,32 +156,63 @@ race acceptance or be abused. The proposed trigger blocks direct assignment,
 transition to accepted, and advancing an unassigned order, but does not secure
 other order fields or trusted owner/service code.
 
-## Setup endpoint and Supabase Auth linking
+## Sign-in, recovery and Supabase Auth linking
 
-`api/password-setup.js` runs on the trusted server. Configure
-`NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and an exact HTTPS
-`PASSWORD_SETUP_ORIGIN` there only; never expose the service key to the
-browser. The Vercel API path is excluded from the SPA rewrite. A Vite-only
-static dev server does not implement this endpoint. The setup page disables
-the SDK's automatic PKCE callback and exchanges the recovery code through the
-endpoint using the original browser's verifier. It removes the code from
-browser history and is served with a no-referrer/no-store policy. The request
-endpoint never returns the lookup result and never creates or binds a profile;
-its service-only preparation RPC can insert the continuity pin for a unique
-already-linked tuple. Public request responses are uniform, although timing
-and mail-delivery side channels still need separate review.
+The Vercel functions require `NEXT_PUBLIC_SUPABASE_URL` and
+`SUPABASE_SERVICE_ROLE_KEY` on the server, plus the exact HTTPS
+`PASSWORD_SETUP_ORIGIN` for recovery redirects. The recovery function prefers
+`SUPABASE_ANON_KEY`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` or `VITE_SUPABASE_ANON_KEY`
+when configured, falling back to the server-only service key. Never expose the
+service key to the browser. It is also used to sign the host-only device cookie
+and HMAC the normalized email/device/IP rate-limit keys. Rotate it through a
+coordinated rollout: rotation invalidates device cookies and effectively resets
+rate buckets. A Vite-only static server does not implement these API routes.
+The SPA rewrite excludes `/api` and `/api/*`, and the reset callback has
+`no-store` and `no-referrer` headers.
 
-Supabase's normal Auth signup, recovery and Google auto-link behavior remain
-unchanged. Google can auto-link a verified provider to an existing Auth account
-with the same email before the app receives the session; the hold protects the
-application profile, **not** Auth identities, passwords or metadata. A new
-same-role signup can create an Auth account before profile registration is
-refused. These are explicit scope choices, not guarantees of no Auth mutation.
-The endpoint sends recovery only when the server finds exactly one matching,
-already-linked profile and confirmed Auth login. Recovery does not establish a
-new link. The pin and browser checks do not restrict Supabase's independent
-Auth endpoints: a recovery token can call Auth's password-update API directly.
-They protect application-profile handling, not the Auth password itself.
+`api/password-signin.js` reserves an attempt with the service-only
+`password_signin_guard` RPC before sending email and password to Auth. The
+fixed 15-minute ceilings are 10 attempts per normalized email, 30 per signed
+browser-device cookie and 100 per trusted Vercel IP (IPv6 grouped by /64).
+All allowed attempts, including successful ones, count. A blocked request does
+not reach Auth. The guard's first phase returns no provider; after Auth returns
+`invalid_credentials`, the trusted function consumes that reservation and
+checks the current `auth.users.encrypted_password` and `auth.identities` rows.
+Expired reservations cannot disclose and are pruned opportunistically; a
+bounded cleanup also removes old rate windows. The server returns the Google
+message only for one confirmed Auth user, at
+least one Google identity, no other identity and no stored password. Ambiguous
+or unavailable checks fail to the generic sign-in error. The service role is a
+trusted boundary: anyone with that key could misuse the internal RPC, so it
+must not be disclosed or exposed to arbitrary callers. No standalone public
+provider lookup is supplied.
+
+`api/password-setup.js` calls the standard Auth recovery endpoint for any
+valid email, without reading or changing profiles. It deliberately uses Auth's
+implicit recovery link rather than same-browser PKCE so the owner can open the
+mail on another device. Once Auth has verified the emailed token it redirects
+with session tokens in the URL fragment. The callback captures and removes the
+fragment during startup, keeps it only in memory and isolates its session from
+existing app sessions. The `type=recovery` fragment field is client-controlled;
+it is not proof of a recovery session. Auth validates the bearer token and
+applies its own password-update rules. On navigation away, the recovery client
+aborts in-flight requests, waits for them to settle, and attempts local signout
+before disposal. An aborted request might already have changed the password on
+the server; signout and revocation are best effort, especially if the browser
+closes or goes offline. Bearer fragments still carry XSS, malicious-extension,
+shared-device and attacker-supplied-session risks; verify the displayed account.
+Auth link expiry, one-time verification, mail scanners, redirect allowlists and
+the security of every script on the callback origin must be reviewed in an
+approved non-production environment. Do not log tokens, passwords, request
+bodies or sensitive headers.
+
+Supabase's normal Auth signup, recovery and automatic provider linking remain
+unchanged. Google can auto-link to an existing Auth account with the same email
+before the app receives the session; the hold protects the **application
+profile**, not Auth identities, passwords or metadata. A same-role signup can
+create an Auth account before profile registration is refused. These are
+explicit scope choices, not guarantees of no Auth mutation. A valid recovery
+session can update Auth directly regardless of any application-profile hold.
 
 ## SQL statement inventory, in file order
 
@@ -175,8 +220,9 @@ The SQL file itself is the complete statement list; this inventory groups
 repeated grants and policies without omitting categories. In file order:
 
 1. `BEGIN`; abort if the known historical `account_identity_links` table,
-   identity-draft RPCs, an overloaded `link_auth_user`, or a prior guard-table
-   foreign key to `auth.users` are installed. Create private
+   identity-draft RPCs, an overloaded `link_auth_user`, a prior guard-table
+   foreign key to `auth.users`, or an obsolete recovery pin/RPC is installed.
+   Also abort if a client role belongs to `service_role`. Create private
    `deliveryboys_rider_guard` schema and revoke client schema access.
    Add `public.users.onboarding_completed` and additive `selfie_url`, with a
    comment on private selfie storage.
@@ -189,10 +235,11 @@ repeated grants and policies without omitting categories. In file order:
    primary key and restrictive profile foreign key or the transaction aborts.
    Install the `deliveryboys_pr8_held_profile` and `deliveryboys_pr8_held_binding`
    triggers so held rows cannot be attached, re-emailed or deleted through those
-   tables. Create the private, RLS-protected `password_recovery_pins` continuity
-   table; it has no Auth or profile foreign keys and is not client/service
-   readable. An existing pin table must have the required columns and uniqueness
-   constraints and no foreign key, or the transaction aborts.
+   tables. Create private, RLS-protected password sign-in limit and temporary
+   reservation tables, expiration indexes, and the service-only two-phase
+   `password_signin_guard`; clients cannot read these tables or invoke the RPC.
+   Existing tables must have the required column types, nullability and primary
+   keys; otherwise the transaction aborts.
 3. Create private `verification_submissions`, `verification_used_objects`,
    `verification_current`, and `rider_profile_photos`; enable RLS and revoke
    client table privileges. Auth IDs are validated by server operations rather
@@ -200,17 +247,13 @@ repeated grants and policies without omitting categories. In file order:
 4. Insert the private, 10 MB JPEG/PNG/WebP bucket if absent. The `DO` preflight
    aborts on an incompatible existing bucket, disabled Storage RLS, or client
    roles with bypass privileges; it does not alter an incompatible bucket.
-5. Create/revoke private verified-email, password, Google, delivery-session and
-   password-setup-session helpers using confirmed Auth data and signed AMR.
+5. Create/revoke private verified-email, password, Google and delivery-session
+   helpers using confirmed Auth data and signed AMR.
 6. Create/revoke private `register_profile`, the two authenticated-only public
    registration wrappers, and `password_registration_identity`.
 7. Create/revoke private `resolve_existing_profile` and grant authenticated
-   `resolve_delivery_identity`. Create service-only `password_setup_action`
-   and `prepare_password_recovery`, plus authenticated-only
-   `signup_confirmation_identity` and `password_setup_identity`. The service
-   preparation pins an already-linked tuple, while the recovery identity RPC
-   checks the pin and current role/email/binding; no profile-claim function is
-   provided.
+   `resolve_delivery_identity` and `signup_confirmation_identity`. There is no
+   recovery pin, profile-dependent recovery RPC or profile-claim function.
 8. Create the private Google email/begin/complete functions and the four
    authenticated customer/rider wrappers. Replace the authenticated step-2
    application function in place with the pending/offline transition and
@@ -261,29 +304,26 @@ inventory and profile/binding guards as a profile quarantine.
    traffic before installation; these local tests do not eliminate that window.
    The list of affected profiles is being handled separately; no live query was
    run here.
-3. **Hosted Auth gate:** verify the existing linked-account recovery flow,
-   mail templates, PKCE challenge and redirect preservation, `recovery` AMR,
-   strict redirect allowlist, exact origin, session revocation and same-browser
-   behavior in an owner-approved non-production environment before rollout.
-   Confirm the owner has the required read/trigger privileges and that no
-   already-installed `password_setup_identity(text)` has an incompatible
-   return type; a conflicting function must not be dropped without approval.
-   The migration aborts if the known historical private identity-link table,
-   its public binding RPCs, a `link_auth_user` overload, or an existing guard
-   foreign key to `auth.users` exists. It cannot discover every unknown binding
-   path: inspect other installed definer RPCs, triggers and private link tables
-   in an authorized non-live schema copy. Review any pre-existing guard tables,
-   especially `legacy_profile_emails` and `password_recovery_pins`, and existing
-   `onboarding_completed`: `IF NOT EXISTS` does not retrofit their columns,
-   nullability, constraints or data. The hold/pin checks cover essential
-   invariants, not the complete schema, triggers or provenance of existing
-   rows; a pre-existing null onboarding value fails closed rather than being
-   repaired. The local Vercel routing transform excludes `/api` and `/api/*`
-   from the SPA fallback and applies no-store/no-referrer to the password
-   callback with or without a trailing slash; this does not prove that the
-   deployed function or secrets are configured.
-   Local PostgreSQL and mocks do not establish hosted behavior. Supabase Auth
-   can still create or auto-link accounts independently of the profile hold.
+3. **Hosted Auth gate:** in an owner-approved non-production project, verify
+   recovery mail templates, implicit redirect fragments, the allowlist/origin,
+   link expiry, scanning, cross-device behavior, session revocation and Auth's
+   configured password-change/current-password/reauthentication/MFA rules.
+   Verify the sign-in guard owner can read `auth.users.encrypted_password` and
+   `auth.identities`, Vercel supplies a single trusted client IP, the service
+   key and origin are configured, and Auth returns the expected error code.
+   If any earlier version of migration `20261130000300` was installed and
+   recorded, migration tooling will not automatically rerun this modified file;
+   a separately reviewed upgrade is needed. Inventory obsolete recovery-pin
+   tables/RPCs and their data rather than dropping them blindly. If executed
+   against those objects, this file aborts rather than removing them. The
+   migration also aborts for known historical private
+   identity paths, link overloads or guard FKs to `auth.users`, but cannot find
+   every unknown binding path. Review existing guard/limit tables and
+   `onboarding_completed`: `IF NOT EXISTS` does not retrofit their full schema
+   or provenance. Local routing, PostgreSQL and mocks do not establish hosted
+   Auth, Storage or deployed-secret behavior. Supabase may create or auto-link
+   Auth accounts independently of the profile hold.
+
 4. **Method proof:** generic `oauth` AMR does not identify its provider after
    another linked identity is removed. The SQL rejects currently linked
    non-Google OAuth/SSO identities, but a previously issued token can outlive
@@ -292,15 +332,19 @@ inventory and profile/binding guards as a profile quarantine.
    Provider-specific trusted session proof, provider configuration and session
    revocation remain required. Legitimate linked-phone users may need a
    reviewed migration; Google can still be used if allowed.
-5. **Abuse/enumeration:** `password_setup_action` and
-   `prepare_password_recovery` are executable by service role only, and the
-   HTTP endpoint returns a uniform message. An unauthenticated request can
-   nevertheless create a permanent pin for an already-linked tuple, even if
-   mail fails, potentially blocking a later legitimate identity change. The
-   endpoint still needs a reviewed distributed rate limit/CAPTCHA, secret-safe
-   logs, email quota, pin retention and timing/side-channel analysis. Supabase's
-   independent Auth endpoints and the existing public profile policy are outside
-   that uniform response. No distributed abuse control is implemented here.
+5. **Abuse/enumeration:** Google-only disclosure is intentional after failed
+   sign-in. The limits apply to this app's guarded sign-in endpoint only: the
+   unchanged public Supabase Auth password endpoint can be called directly and
+   bypass these app-level counters. Device cookies can be cleared or rotated;
+   the IP counter mitigates that but shared NATs can affect legitimate users,
+   and distributed callers can still enumerate slowly. The trusted Vercel IP
+   assumption must be verified and reconsidered for other proxies/hosts. Fixed
+   windows have boundary bursts and targeted email lockout/denial-of-service
+   risk. Recovery responses are generic but still need reviewed abuse controls,
+   mail quota, timing/side-channel analysis and secret-safe logging. No global
+   CAPTCHA, edge firewall, or independent Auth rate-limit configuration is
+   installed by this PR.
+
 6. **Storage and retention:** PGlite models metadata, not the deployed Storage
    service, object ownership, signed URLs, or the bytes. SQL trusts metadata;
    ensure clients cannot forge `storage.objects` through another API. MIME and
@@ -308,7 +352,7 @@ inventory and profile/binding guards as a profile quarantine.
    retention draft described deleting evidence on approval/replacement, but this
    migration retains historical/orphaned files and records indefinitely; there
    is no cleanup worker, quota or expiry. Without Auth foreign keys, a future
-   Auth-account deletion can leave orphaned bindings, pins or evidence; none is
+   Auth-account deletion can leave orphaned bindings or evidence; none is
    deleted here. Client deletion is denied. Resolve legal retention, historical
    public links, signed URL expiry, failed uploads, backups and trusted Storage-
    API cleanup without deleting public photos or weakening replay protection
@@ -322,11 +366,36 @@ inventory and profile/binding guards as a profile quarantine.
    and PostgreSQL 15.20, not hosted Supabase Auth/Storage or production data.
    Local PostgreSQL exercised first-install and reapplication locking,
    same-role signup and Google races, held-profile/manager rejection,
-   role-specific duplicates and concurrent linked-recovery preparation. The
-   Auth triggers present in the fixture were unchanged. The multi-connection
-   PostgreSQL harness was temporary and is not part of `npm test`; make those
-   race checks reproducible before rollout. These tests do not cover every
-   concurrent Auth, privileged or unknown binding path. No preview or
-   production tests were run. Owner-approved integration tests and a
-   deployment/rollback plan remain necessary. Build warnings and dependency
-   audit findings are not resolved.
+   role-specific duplicates, concurrent rate limits and one-time consumption.
+   The Auth triggers present in the fixture were unchanged. The reproducible
+   multi-connection PostgreSQL harness is separate from `npm test` and must use
+   an empty, disposable local database. These tests do not cover every
+   concurrent Auth, privileged or unknown binding path. The app rejects a
+   detected session change during password installation, but the shared SDK
+   can still finish an older in-flight storage write; it is not a cross-tab
+   atomic compare-and-set. No preview or production tests were run. Owner-
+   approved integration tests and a deployment/rollback plan remain necessary.
+   Build warnings and dependency audit findings are not resolved.
+
+### Reproducing the local PostgreSQL races
+
+Install PostgreSQL 15+ locally and `npm ci`. Use a **new disposable cluster and
+empty database**; the harness creates test schemas and cluster-wide roles. It
+refuses TCP, non-temporary data directories and a non-empty test database. For
+example, with `initdb`, `pg_ctl` and `createdb` on the PATH:
+
+```sh
+work=$(mktemp -d)
+initdb -D "$work/data" -A trust -U "$(id -un)"
+mkdir "$work/socket"
+pg_ctl -D "$work/data" -o "-c listen_addresses='' -c unix_socket_directories=$work/socket -p 55432" -w start
+createdb -h "$work/socket" -p 55432 -U "$(id -un)" deliveryboys_guard_test_fresh
+DELIVERYBOYS_TEST_PG_SOCKET="$work/socket" \
+DELIVERYBOYS_TEST_PG_DATABASE=deliveryboys_guard_test_fresh \
+DELIVERYBOYS_TEST_PG_USER="$(id -un)" DELIVERYBOYS_TEST_PG_PORT=55432 npm run test:postgres
+pg_ctl -D "$work/data" -m fast -w stop
+```
+
+Never point the harness at hosted Supabase, production, or a shared cluster.
+Each run needs a new empty database. The harness is not an integration test of
+hosted Auth, Storage, Vercel or live data.

@@ -38,8 +38,8 @@ globalThis.__appSessionUi = ui;
 const bundle = await build({
   stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
     import React from 'react'; import { MemoryRouter } from 'react-router-dom';
-    import { AppContent } from './src/App';
-    export function TestApp() { return <MemoryRouter initialEntries={['/book']}><AppContent/></MemoryRouter>; }
+    import { AppContent, AppRoutes } from './src/App';
+    export function TestApp({ path='/book', routed=true }) { return <MemoryRouter initialEntries={[path]}>{routed ? <AppRoutes/> : <AppContent/>}</MemoryRouter>; }
   ` },
   bundle: true, packages: 'external', platform: 'node', format: 'cjs', write: false,
   define: { 'import.meta.env.DEV': 'false', 'import.meta.env.VITE_VERIFIED_AUTH_PREVIEW': 'undefined' },
@@ -69,7 +69,7 @@ const bundle = await build({
         const n = p.split('/').at(-1); const React = 'const React=require("react");';
         if (n === 'Auth') contents = React + `export const LoginPage=()=>React.createElement('div',null,'Login page'); export const SignupPage=LoginPage; export const ManagerLoginPage=LoginPage;`;
         else if (n === 'VerifiedAuth') contents = React + `export const VerifiedLoginPage=()=>React.createElement('div',null,'Login page'); export const VerifiedSignupPage=VerifiedLoginPage;`;
-        else if (n === 'PasswordSetup') contents = React + `export const RequestPasswordPage=()=>null; export const SetPasswordPage=()=>null; export const ConfirmEmailPage=()=>null;`;
+        else if (n === 'PasswordSetup') contents = React + `export const RequestPasswordPage=()=>React.createElement('div',null,'Recovery request'); export const SetPasswordPage=()=>React.createElement('div',null,'Recovery callback'); export const ConfirmEmailPage=()=>null;`;
         else contents = React + `export default ()=>React.createElement('div',null,${JSON.stringify(n === 'Book' ? 'Protected booking page' : n)});`;
       }
       return { contents, loader: 'js', resolveDir: process.cwd() };
@@ -85,10 +85,26 @@ beforeEach(() => {
   state = { user: { id: 'customer-1', role: 'customer', email: 'customer@example.test' }, usersLoaded: true,
     async loadUsers() {}, async refreshCurrentUser() { return refresh(); }, clearAppSession() { setState({ user: null }); } };
 });
-async function mount() { let r; await act(async () => { r = TestRenderer.create(React.createElement(TestApp)); }); return r; }
+async function mount(props = {}) { let r; await act(async () => { r = TestRenderer.create(React.createElement(TestApp, props)); }); return r; }
 async function dispose(r) { await act(async () => r.unmount()); }
 const text = r => JSON.stringify(r.toJSON());
 const emit = event => { for (const callback of authListeners) callback(event); };
+
+test('recovery routes render independently of app profile loading and session restoration', async () => {
+  state.usersLoaded = false;
+  state.loadUsers = () => { throw new Error('Recovery must not load app profiles'); };
+  refresh = () => { throw new Error('Recovery must not restore an app session'); };
+  const originalUser = state.user;
+  for (const [path, label] of [['/auth/password?role=rider', 'Recovery request'], ['/auth/set-password/?role=rider', 'Recovery callback']]) {
+    const r = await mount({ path, routed: true });
+    try {
+      assert.match(text(r), new RegExp(label));
+      assert.equal(state.user, originalUser);
+      assert.equal(authListeners.size, 1); // revision observer only; no app session restore
+      assert.deepEqual(events, []);
+    } finally { await dispose(r); }
+  }
+});
 
 test('a persisted profile cannot render the customer route until its Auth identity is revalidated', async () => {
   let finish; refresh = () => new Promise(resolve => { finish = resolve; });

@@ -13,14 +13,20 @@ const calls = [];
 const api = {};
 let session, identityMode, identityOverride;
 const authUser = (email, method = 'password') => ({ id: `auth:${email}`, email, email_confirmed_at: '2026-01-01', method });
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, '/api/password-signin');
+  const credentials = JSON.parse(options.body); calls.push(['password', credentials]);
+  return credentials.password === 'valid-password'
+    ? { ok: true, status: 200, async json() { return { access_token: `access:${credentials.email}`, refresh_token: 'refresh' }; } }
+    : { ok: false, status: 401, async json() { return { message: 'Email or password sign-in failed. Check your credentials and try again.' }; } };
+};
 const supabase = {
   auth: {
     async getUser() { calls.push(['getUser']); return { data: { user: session }, error: null }; },
     async signOut(options) { calls.push(['signOut', options]); session = null; return { error: null }; },
-    async signInWithPassword(credentials) {
-      calls.push(['password', credentials]);
-      if (credentials.password !== 'valid-password') return { data: null, error: new Error('wrong password') };
-      session = authUser(credentials.email); return { data: { user: session }, error: null };
+    async setSession(tokens) {
+      session = authUser(tokens.access_token.slice('access:'.length));
+      return { data: { user: session }, error: null };
     },
   },
   async rpc(name, params) {
@@ -33,6 +39,7 @@ const supabase = {
     return { data: [row], error: null };
   },
 };
+const normalSetSession = supabase.auth.setSession;
 const theme = { getState: () => ({ setTheme: value => calls.push(['theme', value]) }) };
 globalThis.__directAuthTest = { api, theme, supabase };
 const bundle = await build({
@@ -51,6 +58,7 @@ const rider = (overrides = {}) => ({ id: 'rider-1', name: 'Rider Name', email: '
 
 beforeEach(() => {
   calls.length = 0; session = authUser('rider@example.test'); identityMode = 'present'; identityOverride = null;
+  supabase.auth.setSession = normalSetSession;
   Object.assign(api, {
     fetchById: async id => { calls.push(['fetch', id]); return null; },
     fetchAll: async () => [],
@@ -272,6 +280,36 @@ test('same-user Auth session changes invalidate an in-flight profile check even 
   finish(rider());
   await assert.rejects(pending, /session changed/);
   assert.equal(useAuthStore.getState().user, null);
+});
+
+test('a password installation permits its own Auth event but not a session change while it is in flight', async () => {
+  api.fetchById = async () => rider();
+  supabase.auth.setSession = async tokens => {
+    session = authUser('rider@example.test');
+    noteAuthSessionChange('SIGNED_IN', { access_token: tokens.access_token });
+    return { data: { user: session, session: { access_token: tokens.access_token } }, error: null };
+  };
+  assert.equal(await useAuthStore.getState().loginWithPassword('rider@example.test', 'valid-password', 'rider'), true);
+
+  let start, finish;
+  const started = new Promise(resolve => { start = resolve; });
+  supabase.auth.setSession = async tokens => {
+    start();
+    await new Promise(resolve => { finish = resolve; });
+    session = authUser('rider@example.test');
+    noteAuthSessionChange('SIGNED_IN', { access_token: tokens.access_token });
+    return { data: { user: session, session: { access_token: tokens.access_token } }, error: null };
+  };
+  const pending = useAuthStore.getState().loginWithPassword('rider@example.test', 'valid-password', 'rider');
+  const rejected = assert.rejects(pending, /session changed/);
+  await started;
+  session = authUser('other@example.test');
+  noteAuthSessionChange('SIGNED_IN', { access_token: 'newer-token' });
+  finish();
+  await rejected;
+  assert.equal(useAuthStore.getState().user, null);
+  // The underlying SDK may still finish writing the older Auth session; the
+  // app refuses to attach its profile, rather than claiming atomic storage.
 });
 
 test('a failed older password attempt cannot sign out a newer Auth session', async () => {

@@ -109,7 +109,6 @@ export function AppContent() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const { data: { subscription } } = supabase.auth.onAuthStateChange(event => {
       if (!active || event === 'INITIAL_SESSION') return;
-      noteAuthSessionChange();
       if (timer) clearTimeout(timer);
       const check = ++revision;
       const current = useAuthStore.getState().user;
@@ -230,8 +229,6 @@ export function AppContent() {
           <Route path="/contact" element={<Contact />} />
           <Route path="/auth/login" element={VERIFIED_AUTH_PREVIEW ? <VerifiedLoginPage /> : <LoginPage />} />
           <Route path="/auth/signup" element={VERIFIED_AUTH_PREVIEW ? <VerifiedSignupPage /> : <SignupPage />} />
-          <Route path="/auth/password" element={<RequestPasswordPage />} />
-          <Route path="/auth/set-password" element={<SetPasswordPage />} />
           <Route path="/auth/confirm" element={<ConfirmEmailPage />} />
           <Route path="/rider/signup" element={<Navigate to="/auth/signup?role=rider" replace />} />
           <Route path="/manager/login" element={VERIFIED_AUTH_PREVIEW ? <VerifiedLoginPage manager /> : <ManagerLoginPage />} />
@@ -256,6 +253,32 @@ export function AppContent() {
   );
 }
 
+// Recovery must not depend on profile loading or the currently signed-in app
+// user. Keep these two routes outside AppContent's startup/session effects; the
+// ordinary app revalidates its saved session when the user returns to it.
+export function AppRoutes() {
+  const { pathname } = useLocation();
+  const theme = useThemeStore(s => s.theme);
+  // Keep the revision observer alive across route changes, without restoring or
+  // modifying the shared session while a recovery screen is open.
+  useEffect(() => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event !== 'INITIAL_SESSION') noteAuthSessionChange(event, session);
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+  const path = pathname.replace(/\/+$/, '');
+  if (path === '/auth/password' || path === '/auth/set-password') {
+    return <div className={theme === 'dark' ? 'theme-dark' : 'theme-light'}>
+      <Routes>
+        <Route path="/auth/password" element={<RequestPasswordPage />} />
+        <Route path="/auth/set-password" element={<SetPasswordPage />} />
+      </Routes>
+    </div>;
+  }
+  return <AppContent />;
+}
+
 export default function App() {
   return (
     // reducedMotion="user" makes every motion.* component and
@@ -269,7 +292,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <BrowserRouter>
         <DebugErrorBoundary>
-          <AppContent />
+          <AppRoutes />
         </DebugErrorBoundary>
       </BrowserRouter>
     </MotionConfig>

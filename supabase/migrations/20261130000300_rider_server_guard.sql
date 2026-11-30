@@ -23,6 +23,19 @@ begin
        where n.nspname = 'deliveryboys_rider_guard' and c.contype = 'f' and c.confrelid = to_regclass('auth.users')) then
     raise exception 'Incompatible historical identity binding path or Auth foreign key is installed; stop for review';
   end if;
+  if pg_catalog.pg_has_role('anon', 'service_role', 'member')
+     or pg_catalog.pg_has_role('authenticated', 'service_role', 'member') then
+    raise exception 'Client roles must not inherit the trusted service role';
+  end if;
+  -- Do not leave an earlier draft's recovery gates or anonymous lookup active.
+  -- This first-install proposal does not delete unknown pre-existing data.
+  if to_regclass('deliveryboys_rider_guard.password_recovery_pins') is not null
+     or to_regprocedure('public.password_setup_action(text,text)') is not null
+     or to_regprocedure('public.prepare_password_recovery(text,text)') is not null
+     or to_regprocedure('public.password_setup_identity(text)') is not null
+     or to_regprocedure('deliveryboys_rider_guard.has_password_setup_session()') is not null then
+    raise exception 'Obsolete password recovery draft is installed; stop for review';
+  end if;
 end;
 $$;
 
@@ -139,53 +152,127 @@ revoke all on function deliveryboys_rider_guard.guard_held_binding() from public
 create or replace trigger deliveryboys_pr8_held_binding before insert or update on deliveryboys_rider_guard.profile_bindings
 for each row execute function deliveryboys_rider_guard.guard_held_binding();
 
--- A recovery request may only pin an already-linked profile; it is not a
--- profile binding or ownership proof. Keep the role/email/Auth/profile tuple
--- across retries even if another operation later removes or replaces a row.
--- There are deliberately no foreign keys that could erase it on deletion or
--- create triggers on auth.users. A differing tuple fails closed, not re-pinned.
-create table if not exists deliveryboys_rider_guard.password_recovery_pins (
-  app_role text not null check (app_role in ('customer', 'rider')),
-  email text not null,
-  auth_user_id uuid not null,
-  app_user_id text not null,
-  created_at timestamptz not null default now(),
-  primary key (app_role, email),
-  unique (app_role, auth_user_id),
-  unique (app_role, app_user_id)
+-- The password-sign-in server counts attempts in fixed 15-minute windows.
+-- Keys are HMACs made with a server-only secret, not raw email or IP. These
+-- counters do not link profiles and do not control password recovery.
+create table if not exists deliveryboys_rider_guard.password_signin_limits (
+  kind text not null check (kind in ('device', 'email', 'ip')),
+  key_hash text not null check (key_hash ~ '^[0-9a-f]{64}$'),
+  window_started timestamptz not null,
+  attempts integer not null check (attempts > 0),
+  primary key (kind, key_hash)
 );
--- A pre-existing table must not silently omit uniqueness or add a foreign key
--- that can cascade away a continuity pin. These checks are not a full schema
--- or data provenance audit of an existing table.
+create index if not exists password_signin_limits_expiry on deliveryboys_rider_guard.password_signin_limits(window_started);
+create table if not exists deliveryboys_rider_guard.password_signin_attempts (
+  attempt_id uuid primary key,
+  email_key text not null,
+  device_key text not null,
+  ip_key text not null,
+  expires_at timestamptz not null
+);
+create index if not exists password_signin_attempts_expiry on deliveryboys_rider_guard.password_signin_attempts(expires_at);
+-- IF NOT EXISTS must not silently accept a table unable to enforce one atomic
+-- counter per key or one reservation per attempt.
 do $$
 declare
-  r oid := 'deliveryboys_rider_guard.password_recovery_pins'::regclass;
-  role_col smallint;
-  email_col smallint;
-  auth_col smallint;
-  app_col smallint;
+  l oid := 'deliveryboys_rider_guard.password_signin_limits'::regclass;
+  a oid := 'deliveryboys_rider_guard.password_signin_attempts'::regclass;
 begin
-  select attnum into role_col from pg_catalog.pg_attribute where attrelid = r and attname = 'app_role' and not attisdropped;
-  select attnum into email_col from pg_catalog.pg_attribute where attrelid = r and attname = 'email' and not attisdropped;
-  select attnum into auth_col from pg_catalog.pg_attribute where attrelid = r and attname = 'auth_user_id' and not attisdropped;
-  select attnum into app_col from pg_catalog.pg_attribute where attrelid = r and attname = 'app_user_id' and not attisdropped;
-  if (select count(*) from pg_catalog.pg_attribute a where a.attrelid = r and not a.attisdropped and a.attnotnull and (
-       (a.attname in ('app_role','email','app_user_id') and a.atttypid = 'text'::regtype)
-       or (a.attname = 'auth_user_id' and a.atttypid = 'uuid'::regtype)
-       or (a.attname = 'created_at' and a.atttypid = 'timestamptz'::regtype))) <> 5
-     or not exists(select 1 from pg_catalog.pg_constraint c where c.conrelid = r and c.contype = 'p'
-       and c.conkey = array[role_col, email_col]::smallint[])
-     or not exists(select 1 from pg_catalog.pg_constraint c where c.conrelid = r and c.contype = 'u'
-       and c.conkey = array[role_col, auth_col]::smallint[])
-     or not exists(select 1 from pg_catalog.pg_constraint c where c.conrelid = r and c.contype = 'u'
-       and c.conkey = array[role_col, app_col]::smallint[])
-     or exists(select 1 from pg_catalog.pg_constraint c where c.conrelid = r and c.contype = 'f') then
-    raise exception 'Incompatible password recovery continuity table; stop for review';
+  if (select count(*) from pg_catalog.pg_attribute x where x.attrelid = l and not x.attisdropped and x.attnotnull and (
+       (x.attname in ('kind', 'key_hash') and x.atttypid = 'text'::regtype)
+       or (x.attname = 'window_started' and x.atttypid = 'timestamptz'::regtype)
+       or (x.attname = 'attempts' and x.atttypid = 'integer'::regtype))) <> 4
+     or (select array_agg(x.attname::text order by k.ord) from pg_catalog.pg_constraint c
+       cross join lateral unnest(c.conkey) with ordinality k(attnum, ord)
+       join pg_catalog.pg_attribute x on x.attrelid = c.conrelid and x.attnum = k.attnum
+       where c.conrelid = l and c.contype = 'p') is distinct from array['kind','key_hash']::text[]
+     or (select count(*) from pg_catalog.pg_attribute x where x.attrelid = a and not x.attisdropped and x.attnotnull and (
+       (x.attname = 'attempt_id' and x.atttypid = 'uuid'::regtype)
+       or (x.attname in ('email_key', 'device_key', 'ip_key') and x.atttypid = 'text'::regtype)
+       or (x.attname = 'expires_at' and x.atttypid = 'timestamptz'::regtype))) <> 5
+     or (select array_agg(x.attname::text order by k.ord) from pg_catalog.pg_constraint c
+       cross join lateral unnest(c.conkey) with ordinality k(attnum, ord)
+       join pg_catalog.pg_attribute x on x.attrelid = c.conrelid and x.attnum = k.attnum
+       where c.conrelid = a and c.contype = 'p') is distinct from array['attempt_id']::text[] then
+    raise exception 'Incompatible password sign-in guard tables; stop for review';
   end if;
 end;
 $$;
-alter table deliveryboys_rider_guard.password_recovery_pins enable row level security;
-revoke all on deliveryboys_rider_guard.password_recovery_pins from public, anon, authenticated, service_role;
+alter table deliveryboys_rider_guard.password_signin_limits enable row level security;
+alter table deliveryboys_rider_guard.password_signin_attempts enable row level security;
+revoke all on deliveryboys_rider_guard.password_signin_limits from public, anon, authenticated, service_role;
+revoke all on deliveryboys_rider_guard.password_signin_attempts from public, anon, authenticated, service_role;
+
+-- Only the trusted sign-in server can use this single two-phase guard. A
+-- reservation counts BEFORE Auth is called and returns no provider status.
+-- After an invalid-credentials response the server consumes that reservation
+-- and checks the CURRENT password/identity state. No anonymous provider lookup
+-- is offered. The server intentionally discloses Google-only status on that
+-- failed sign-in, as requested; the service key itself must remain secret.
+create or replace function public.password_signin_guard(
+  p_phase text, p_attempt_id uuid, p_email text, p_email_key text,
+  p_device_key text, p_ip_key text
+) returns table(allowed boolean, google_only boolean)
+language plpgsql security definer set search_path = pg_catalog as $$
+declare
+  v_email text := nullif(lower(trim(p_email)), '');
+  v_now timestamptz := clock_timestamp();
+  v_kind text;
+  v_key text;
+  v_limit integer;
+  v_attempts integer;
+  v_count bigint;
+  v_google boolean;
+begin
+  if p_phase is null or p_phase not in ('begin', 'failed', 'complete') or p_attempt_id is null
+     or v_email is null or length(v_email) > 320 or v_email !~ '^[^[:space:]@]+@[^[:space:]@]+$'
+     or p_email_key is null or p_email_key !~ '^[0-9a-f]{64}$'
+     or p_device_key is null or p_device_key !~ '^[0-9a-f]{64}$'
+     or p_ip_key is null or p_ip_key !~ '^[0-9a-f]{64}$' then
+    return query select false, false; return;
+  end if;
+  if p_phase = 'begin' then
+    -- All transactions take the buckets in the same order. Stop as soon as a
+    -- bucket is exhausted, before creating buckets for unattempted accounts.
+    for v_kind, v_key, v_limit in
+      select x.kind, x.key_hash, x.maximum from (values
+        (1, 'ip'::text, p_ip_key, 100), (2, 'device'::text, p_device_key, 30),
+        (3, 'email'::text, p_email_key, 10)
+      ) as x(position, kind, key_hash, maximum) order by x.position
+    loop
+      insert into deliveryboys_rider_guard.password_signin_limits as counters(kind, key_hash, window_started, attempts)
+        values(v_kind, v_key, v_now, 1)
+        on conflict (kind, key_hash) do update set
+          window_started = case when counters.window_started <= v_now - interval '15 minutes' then v_now else counters.window_started end,
+          attempts = case when counters.window_started <= v_now - interval '15 minutes' then 1 else least(counters.attempts, 999999) + 1 end
+        returning attempts into v_attempts;
+      if v_attempts > v_limit then return query select false, false; return; end if;
+    end loop;
+    insert into deliveryboys_rider_guard.password_signin_attempts(attempt_id, email_key, device_key, ip_key, expires_at)
+      values(p_attempt_id, p_email_key, p_device_key, p_ip_key, v_now + interval '2 minutes');
+    -- Bounded opportunistic cleanup; never discard a live window/reservation.
+    if right(p_attempt_id::text, 2) in ('00', '01') then
+      delete from deliveryboys_rider_guard.password_signin_attempts where ctid in
+        (select ctid from deliveryboys_rider_guard.password_signin_attempts where expires_at < v_now limit 200 for update skip locked);
+      delete from deliveryboys_rider_guard.password_signin_limits where ctid in
+        (select ctid from deliveryboys_rider_guard.password_signin_limits where window_started < v_now - interval '1 day' limit 200 for update skip locked);
+    end if;
+    return query select true, false; return;
+  end if;
+  delete from deliveryboys_rider_guard.password_signin_attempts
+    where attempt_id = p_attempt_id and email_key = p_email_key and device_key = p_device_key
+      and ip_key = p_ip_key and expires_at > v_now;
+  if not found then return query select false, false; return; end if;
+  if p_phase = 'complete' then return query select true, false; return; end if;
+  select count(*), coalesce(bool_or(a.email_confirmed_at is not null and coalesce(a.encrypted_password, '') = ''
+    and exists(select 1 from auth.identities i where i.user_id = a.id and i.provider = 'google')
+    and not exists(select 1 from auth.identities i where i.user_id = a.id and i.provider is distinct from 'google')), false)
+    into v_count, v_google from auth.users a where lower(trim(a.email)) = v_email;
+  return query select true, v_count = 1 and v_google;
+end;
+$$;
+revoke all on function public.password_signin_guard(text,uuid,text,text,text,text) from public, anon, authenticated;
+grant execute on function public.password_signin_guard(text,uuid,text,text,text,text) to service_role;
 
 -- Additive, private evidence and replay history. Paths and storage ETags must
 -- never be put in public.users. The current pointer is tied to the submitting
@@ -290,24 +377,10 @@ create or replace function deliveryboys_rider_guard.has_delivery_session()
 returns boolean language sql stable set search_path = pg_catalog as $$
   select deliveryboys_rider_guard.has_password_session() or deliveryboys_rider_guard.has_google_session();
 $$;
--- The trusted setup endpoint sends a PKCE recovery link. Neither this session
--- nor a normal signup-confirmation session opens a delivery or manager session.
--- A mixed method cannot be substituted for this recovery-link session.
-create or replace function deliveryboys_rider_guard.has_password_setup_session()
-returns boolean language sql stable set search_path = pg_catalog as $$
-  select deliveryboys_rider_guard.has_verified_email()
-    and coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
-    and not coalesce(auth.jwt()->'amr' @> '[{"method":"password"}]'::jsonb, false)
-    and not coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
-    and not coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
-    and not coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false)
-    and not coalesce(auth.jwt()->'amr' @> '[{"method":"otp"}]'::jsonb, false);
-$$;
 revoke all on function deliveryboys_rider_guard.has_verified_email() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.has_password_session() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.has_google_session() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.has_delivery_session() from public, anon, authenticated;
-revoke all on function deliveryboys_rider_guard.has_password_setup_session() from public, anon, authenticated;
 
 -- This helper is not callable by clients. The fixed-role public wrappers accept
 -- a profile only after a confirmed email/password Auth session. Phone is
@@ -490,90 +563,6 @@ $$;
 revoke all on function public.resolve_delivery_identity(text) from public, anon, authenticated;
 grant execute on function public.resolve_delivery_identity(text) to authenticated;
 
--- This lookup is exclusively for the trusted server. It never creates or
--- binds an account. Only a unique, already-linked customer/rider profile may
--- receive a recovery link; unlinked, held, duplicate and conflicting rows fail
--- closed. The public HTTP response does not disclose the result.
-create or replace function public.password_setup_action(p_role text, p_email text)
-returns text language plpgsql security definer set search_path = pg_catalog as $$
-declare
-  v_email text := nullif(lower(trim(p_email)), '');
-  v_count bigint;
-  v_auth_id uuid;
-  v_row public.users%rowtype;
-  v_binding deliveryboys_rider_guard.profile_bindings%rowtype;
-begin
-  if p_role is null or p_role not in ('customer','rider') or v_email is null
-     or length(v_email) > 320 or strpos(v_email, '@') < 2 or right(v_email, 1) = '@'
-     or v_email = 'support.deliveryboysgh@gmail.com' then return 'unavailable'; end if;
-  select count(*) into v_count from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
-  if v_count <> 1 then return 'unavailable'; end if;
-  select u.* into v_row from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
-  if v_row.onboarding_completed is not true
-     or exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = v_row.id) then
-    return 'review';
-  end if;
-  select count(*), min(a.id::text)::uuid into v_count, v_auth_id from auth.users a where lower(trim(a.email)) = v_email;
-  -- Count all matching Auth rows before requiring confirmation, so a second
-  -- unconfirmed login cannot be ignored as a duplicate. The address must
-  -- already be confirmed before the endpoint asks Auth to send recovery mail.
-  if v_count <> 1 or not exists(select 1 from auth.users a
-    where a.id = v_auth_id and a.email_confirmed_at is not null) then return 'review'; end if;
-  select b.* into v_binding from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_row.id;
-  if (v_row.auth_user_id is null and v_binding.app_user_id is null)
-     or (v_row.auth_user_id is not null and v_row.auth_user_id <> v_auth_id)
-     or (v_binding.app_user_id is not null and (v_binding.auth_user_id <> v_auth_id
-         or v_binding.app_role <> p_role or v_binding.completed_at is null))
-     or exists(select 1 from public.users u where u.id <> v_row.id and u.role = p_role and u.auth_user_id = v_auth_id)
-     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
-       where b.app_user_id <> v_row.id and b.app_role = p_role and b.auth_user_id = v_auth_id)
-     or exists(select 1 from deliveryboys_rider_guard.verification_current c
-       where c.app_user_id = v_row.id and c.auth_user_id <> v_auth_id)
-     or exists(select 1 from deliveryboys_rider_guard.password_recovery_pins p
-       where p.app_role = p_role and (p.email = v_email or p.auth_user_id = v_auth_id or p.app_user_id = v_row.id)
-         and (p.email <> v_email or p.auth_user_id <> v_auth_id or p.app_user_id <> v_row.id)) then return 'review'; end if;
-  return 'recovery';
-end;
-$$;
-revoke all on function public.password_setup_action(text,text) from public, anon, authenticated;
-grant execute on function public.password_setup_action(text,text) to service_role;
-
--- The service pins only the exact already-linked tuple before issuing mail.
--- A failed mail or password update leaves that tuple in place for a retry.
--- Conflicts fail closed and this operation never updates a profile or Auth.
-create or replace function public.prepare_password_recovery(p_role text, p_email text)
-returns text language plpgsql security definer set search_path = pg_catalog as $$
-declare
-  v_email text := nullif(lower(trim(p_email)), '');
-  v_auth_id uuid;
-  v_app_id text;
-begin
-  if public.password_setup_action(p_role, v_email) <> 'recovery' then return 'review'; end if;
-  select min(a.id::text)::uuid into v_auth_id from auth.users a where lower(trim(a.email)) = v_email;
-  if v_auth_id is null then return 'review'; end if;
-  perform pg_advisory_xact_lock(hashtextextended('binding:' || v_auth_id::text || ':' || p_role, 0));
-  perform pg_advisory_xact_lock(hashtextextended('signup:' || p_role || ':email:' || v_email, 0));
-  if public.password_setup_action(p_role, v_email) <> 'recovery' then return 'review'; end if;
-  select u.id into v_app_id from public.users u
-    where u.role = p_role and lower(trim(u.email)) = v_email for update;
-  if v_app_id is null then return 'review'; end if;
-  perform 1 from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_app_id for update;
-  if public.password_setup_action(p_role, v_email) <> 'recovery'
-     or not exists(select 1 from auth.users a where a.id = v_auth_id and lower(trim(a.email)) = v_email) then
-    return 'review';
-  end if;
-  insert into deliveryboys_rider_guard.password_recovery_pins(app_role, email, auth_user_id, app_user_id)
-    values(p_role, v_email, v_auth_id, v_app_id) on conflict do nothing;
-  if not exists(select 1 from deliveryboys_rider_guard.password_recovery_pins p
-    where p.app_role = p_role and p.email = v_email and p.auth_user_id = v_auth_id and p.app_user_id = v_app_id) then
-    return 'review';
-  end if;
-  return 'recovery';
-end;
-$$;
-revoke all on function public.prepare_password_recovery(text,text) from public, anon, authenticated;
-grant execute on function public.prepare_password_recovery(text,text) to service_role;
-
 create or replace function public.signup_confirmation_identity()
 returns table(auth_user_id uuid, email text)
 language sql stable security definer set search_path = pg_catalog as $$
@@ -582,32 +571,8 @@ language sql stable security definer set search_path = pg_catalog as $$
       and coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false);
 $$;
 
--- Recheck the exact Auth identity, role, email and existing profile binding
--- after the email link is opened. Recovery never creates or changes a binding.
-create or replace function public.password_setup_identity(p_role text)
-returns table(auth_user_id uuid, email text, profile_id text)
-language plpgsql stable security definer set search_path = pg_catalog as $$
-declare v_email text;
-begin
-  if not deliveryboys_rider_guard.has_password_setup_session() then
-    raise exception 'Account needs review' using errcode = '42501';
-  end if;
-  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
-  if public.password_setup_action(p_role, v_email) <> 'recovery'
-     or not exists(select 1 from public.users u join deliveryboys_rider_guard.password_recovery_pins p
-       on p.app_user_id = u.id and p.app_role = u.role
-       where u.role = p_role and lower(trim(u.email)) = v_email
-         and p.email = v_email and p.auth_user_id = auth.uid()) then
-    raise exception 'Account needs review' using errcode = '42501';
-  end if;
-  return query select auth.uid(), v_email, u.id from public.users u
-    where u.role = p_role and lower(trim(u.email)) = v_email;
-end;
-$$;
 revoke all on function public.signup_confirmation_identity() from public, anon, authenticated;
-revoke all on function public.password_setup_identity(text) from public, anon, authenticated;
 grant execute on function public.signup_confirmation_identity() to authenticated;
-grant execute on function public.password_setup_identity(text) to authenticated;
 
 -- Google onboarding begins only after a verified OAuth identity exists. The
 -- public wrappers choose the account type and never accept an email or ID.

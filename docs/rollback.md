@@ -170,13 +170,15 @@ migration and that no later release depends on them. Existing users/orders
 policies, the `auth_user_id` link guard, and user/order data are left untouched.
 The additive `onboarding_completed` and `selfie_url` columns, private tables,
 Auth accounts and private bucket/objects are retained. The previous step-2
-function definition is restored. Delivery identity and setup RPCs are removed;
-Auth accounts/passwords and established bindings are not undone.
+function definition is restored. Delivery identity and sign-in guard RPCs are
+removed; Auth accounts/passwords and established bindings are not undone.
 The strengthened `is_manager`, `my_user_id`, `link_auth_user` and
 `save_signup_name`, their session helpers, the private hold inventory and the
 public-profile/private-binding hold triggers remain as a **profile quarantine**.
-The private recovery continuity pins are retained as data for any later
-reviewed reapplication; the setup and pin-preparation RPCs are removed.
+The private rate counters and short-lived attempt reservations are retained;
+their service-only guard RPC is removed. The new app's guarded password sign-in
+will fail closed until the matching client/guard is restored. This migration
+creates no recovery pins or profile-dependent recovery RPCs.
 The hold inventory and guards prevent automatic binding of held profiles after
 rollback; they do not prevent Supabase Auth account creation or automatic
 provider linking. This is not a complete application rollback. The restored
@@ -239,10 +241,8 @@ drop function if exists public.rider_verification_can_read(text,text);
 drop function if exists public.accept_delivery_order(uuid);
 drop function if exists public.resolve_delivery_identity(text);
 drop function if exists public.password_registration_identity();
-drop function if exists public.password_setup_identity(text);
 drop function if exists public.signup_confirmation_identity();
-drop function if exists public.prepare_password_recovery(text,text);
-drop function if exists public.password_setup_action(text,text);
+drop function if exists public.password_signin_guard(text,uuid,text,text,text,text);
 drop function if exists public.complete_google_rider_onboarding(text,text,text,text,text,text);
 drop function if exists public.complete_google_customer_onboarding(text,text);
 drop function if exists public.begin_google_rider_onboarding();
@@ -278,7 +278,6 @@ end;
 $$;
 drop function if exists deliveryboys_rider_guard.verified_rider_id();
 drop function if exists deliveryboys_rider_guard.resolve_existing_profile(text);
-drop function if exists deliveryboys_rider_guard.has_password_setup_session();
 -- Keep verified_manager, has_delivery_session, has_google_session,
 -- has_password_session and has_verified_email for the retained step-1
 -- compatibility helpers. Keep the held-profile and held-binding triggers and

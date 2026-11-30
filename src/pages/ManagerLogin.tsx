@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { Shield } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
@@ -87,6 +87,7 @@ export default function ManagerLoginPage() {
           <input type="email" aria-label="Manager email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} placeholder="Manager email" className={inp} />
           <input type="password" aria-label="Password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="Password" className={inp} />
           {error && <p role="alert" className="text-red-400 text-sm text-center">{error}</p>}
+          <Link to="/auth/password?role=customer&from=manager" className="block text-center text-sm font-semibold text-brand">Forgot your password?</Link>
           <button type="submit" disabled={busy} className="w-full bg-brand text-white py-3.5 rounded-full font-bold hover:bg-brand-dark transition disabled:opacity-60">{busy ? 'Checking…' : 'Sign In with Email'}</button>
           <button type="button" disabled={busy} onClick={continueWithGoogle}
             className={cn('w-full py-3.5 rounded-full font-bold border transition disabled:opacity-60', dk ? 'border-white/10 text-white' : 'border-gray-200 text-gray-800')}>

@@ -3,7 +3,7 @@ import type { VehicleType } from './types';
 
 const managerEmail = 'support.deliveryboysgh@gmail.com';
 export type DeliveryRole = 'customer' | 'rider';
-export type PasswordSetupIdentity = { authUserId: string; profileId: string; email: string };
+export type PasswordSetupIdentity = { email: string };
 
 type SignupDetails = {
   role: DeliveryRole;
@@ -21,6 +21,41 @@ export function deliveryEmail(email: string): string {
 
 export function validateNewPassword(password: string): void {
   if (password.length < 8) throw new Error('Choose a password with at least 8 characters.');
+  if (password.length > 1024) throw new Error('Choose a password with no more than 1024 characters.');
+}
+
+const genericSignInError = 'Email or password sign-in failed. Check your credentials and try again.';
+const googleOnlyError = 'This account uses Google. Sign in with Google.';
+const rateLimitError = 'Too many sign-in attempts. Please wait 15 minutes and try again.';
+const signInUnavailable = 'Sign-in is temporarily unavailable. Please try again.';
+
+/** The server reserves email/device/IP limits and actually attempts the
+ * password before it may disclose Google-only status. It never accepts a
+ * provider-only lookup. The Auth session is installed only on success. */
+export async function guardedPasswordSignIn(
+  client: SupabaseClient, email: string, password: string, beforeSession?: () => void, afterSession?: (accessToken: string) => void,
+) {
+  let response: Response;
+  try {
+    response = await fetch('/api/password-signin', {
+      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+  } catch { throw new Error(signInUnavailable); }
+  let payload: { message?: string; access_token?: string; refresh_token?: string };
+  try { payload = await response.json(); } catch { throw new Error(signInUnavailable); }
+  if (!response.ok) {
+    if (response.status === 429) throw new Error(rateLimitError);
+    if (response.status === 401) throw new Error(payload?.message === googleOnlyError ? googleOnlyError : genericSignInError);
+    throw new Error(signInUnavailable);
+  }
+  if (typeof payload?.access_token !== 'string' || !payload.access_token ||
+      typeof payload.refresh_token !== 'string' || !payload.refresh_token) throw new Error(signInUnavailable);
+  beforeSession?.();
+  const { data, error } = await client.auth.setSession({ access_token: payload.access_token, refresh_token: payload.refresh_token });
+  if (error) throw new Error(signInUnavailable);
+  afterSession?.(data.session?.access_token || payload.access_token);
+  return data;
 }
 
 export function createEmailPasswordAuth(client: SupabaseClient) {
@@ -47,112 +82,71 @@ export function createEmailPasswordAuth(client: SupabaseClient) {
       }
       return data;
     },
-    async signIn(email: string, password: string) {
+    async signIn(email: string, password: string, beforeSession?: () => void, afterSession?: (accessToken: string) => void) {
       const address = deliveryEmail(email);
       if (!password) throw new Error('Enter your password.');
-      const { data, error } = await client.auth.signInWithPassword({ email: address, password });
-      if (error) throw new Error('Email or password sign-in failed. Check your credentials and try again.');
-      return data;
-    },
-    async resetPassword(email: string, redirectTo: string) {
-      const { data, error } = await client.auth.resetPasswordForEmail(deliveryEmail(email), { redirectTo });
-      if (error) throw error;
-      return data;
+      return guardedPasswordSignIn(client, address, password, beforeSession, afterSession);
     },
   };
 }
 
-const setupStoragePrefix = 'deliveryboys-password-setup:';
-const setupTokenPattern = /^[A-Za-z0-9_-]{43}$/;
-const flowPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const linkError = 'This link could not be verified or the account needs review. Request a new link or contact support.';
+const linkError = 'This link could not be verified. Request a new link or contact support.';
 
-function base64url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-/** Request the same public response for every valid email. The eligibility
- * lookup is server-only, and only already-linked profiles may receive a
- * recovery link. PKCE's verifier stays in the initiating browser. */
+/** Request the same public response for every valid email. Supabase Auth sends
+ * recovery mail by account email, independently of any application profile. */
 export async function requestPasswordSetup(email: string, role: DeliveryRole): Promise<void> {
   const address = email.trim().toLowerCase();
   if (address.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(address)) throw new Error('Enter a valid email address.');
-  const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  const challenge = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
-  const flow = crypto.randomUUID();
-  const key = setupStoragePrefix + flow;
   try {
-    localStorage.setItem(key, JSON.stringify({ verifier, role, expires: Date.now() + 30 * 60 * 1000 }));
     const response = await fetch('/api/password-setup', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'request', email: address, role, challenge, flow }),
+      body: JSON.stringify({ action: 'request', email: address, role }),
     });
     const payload = await response.json();
     if (!response.ok || typeof payload?.message !== 'string') throw new Error('Unavailable');
-  } catch {
-    localStorage.removeItem(key);
-    throw new Error('Password setup is temporarily unavailable. Please try again.');
-  }
+  } catch { throw new Error('Password setup is temporarily unavailable. Please try again.'); }
 }
 
-/** Redeem the recovery link with the original browser's PKCE verifier. This
- * temporary Auth session is not a delivery or manager session. */
-export async function exchangePasswordSetupLink(
-  client: SupabaseClient, role: DeliveryRole, flow: string | null, code: string | null,
+/** The Auth-verified email link can be opened on another device. Its tokens
+ * are installed only in the in-memory recovery client, not the app session. */
+export async function openPasswordRecoveryLink(
+  client: SupabaseClient, tokens: { type: string | null; accessToken: string | null; refreshToken: string | null } | null,
 ): Promise<void> {
-  if (!flow || !flowPattern.test(flow) || !code || code.length > 512) {
-    throw new Error(linkError);
-  }
-  const key = setupStoragePrefix + flow;
-  let stored: { verifier?: string; role?: string; expires?: number } | null = null;
+  if (tokens?.type !== 'recovery' || !tokens.accessToken || tokens.accessToken.length > 16384 ||
+      !tokens.refreshToken || tokens.refreshToken.length > 4096) throw new Error(linkError);
   try {
-    const raw = localStorage.getItem(key);
-    localStorage.removeItem(key); // one attempt; a used or expired link is never replayed
-    stored = raw ? JSON.parse(raw) : null;
-  } catch { throw new Error(linkError); }
-  if (!stored?.verifier || !setupTokenPattern.test(stored.verifier) || stored.role !== role ||
-      typeof stored.expires !== 'number' || stored.expires <= Date.now()) throw new Error(linkError);
-  try {
-    const response = await fetch('/api/password-setup', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'exchange', code, verifier: stored.verifier }),
-    });
-    if (!response.ok) throw new Error('Invalid link');
-    const session = await response.json();
-    if (typeof session.access_token !== 'string' || typeof session.refresh_token !== 'string') throw new Error('Invalid session');
-    const { error } = await client.auth.setSession({ access_token: session.access_token, refresh_token: session.refresh_token });
+    const { error } = await client.auth.setSession({ access_token: tokens.accessToken, refresh_token: tokens.refreshToken });
     if (error) throw error;
   } catch { throw new Error(linkError); }
 }
 
-/** Recovery can update only the already-linked login selected by the server.
- * It never creates or changes a profile binding, including on a retry. */
-export async function setPasswordFromEmailLink(
-  client: SupabaseClient, role: DeliveryRole, password: string, expected: PasswordSetupIdentity,
-): Promise<void> {
+/** Auth verifies the recovery session and applies the password to that Auth
+ * user. The isolated client never opens or changes an application binding;
+ * profile, role, login and email changes are not recovery eligibility gates. */
+export async function setPasswordFromEmailLink(client: SupabaseClient, password: string): Promise<void> {
   validateNewPassword(password);
-  const first = await client.auth.getUser();
-  const current = first.data.user;
-  if (first.error || !current?.id || !current.email || !current.email_confirmed_at) throw new Error(linkError);
-  if (!expected?.profileId || current.id !== expected.authUserId ||
-      current.email.trim().toLowerCase() !== expected.email.trim().toLowerCase()) {
-    throw new Error('Your sign-in changed. Request a new link.');
-  }
-  const { data, error } = await client.rpc('password_setup_identity', { p_role: role });
-  const identity = Array.isArray(data) && data.length === 1 ? data[0] : null;
-  if (error || !identity || identity.auth_user_id !== expected.authUserId || identity.profile_id !== expected.profileId ||
-      typeof identity.email !== 'string' || identity.email.trim().toLowerCase() !== expected.email.trim().toLowerCase()) {
+  const endSession = async () => { try { await client.auth.signOut({ scope: 'local' }); } catch { /* best effort */ } };
+  try {
+    const { data, error } = await client.auth.getUser();
+    if (error || !data.user?.id) throw new Error(linkError);
+  } catch {
+    await endSession();
     throw new Error(linkError);
   }
-  const last = await client.auth.getUser();
-  if (last.error || last.data.user?.id !== current.id || last.data.user.email?.trim().toLowerCase() !== current.email.trim().toLowerCase()) {
-    throw new Error('Your sign-in changed. Request a new link.');
+  let updateError;
+  try { ({ error: updateError } = await client.auth.updateUser({ password })); }
+  catch {
+    await endSession();
+    throw new Error('Could not confirm that your password was saved. Try signing in or request another recovery link.');
   }
-  const { error: updateError } = await client.auth.updateUser({ password });
   if (updateError) {
-    await client.auth.signOut({ scope: 'local' });
+    await endSession();
     throw new Error('Could not set your password. Request another recovery link and try again.');
   }
-  const { error: signOutError } = await client.auth.signOut({ scope: 'local' });
-  if (signOutError) throw new Error('Your password was saved, but the setup session could not be closed. Sign out before continuing.');
+  try {
+    const { error } = await client.auth.signOut({ scope: 'local' });
+    if (error) throw error;
+  } catch {
+    throw new Error('Your password was saved, but the setup session could not be closed. Sign out before continuing.');
+  }
 }

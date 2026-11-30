@@ -79,7 +79,22 @@ let authGeneration = 0;
 // password session replaced by a recovery link). Track Auth events separately
 // from app-session generations, even while no app profile is installed.
 let authSessionRevision = 0;
-export function noteAuthSessionChange() { authSessionRevision++; }
+let lastAuthEvent: { event: string; accessToken: string | null } | null = null;
+export function noteAuthSessionChange(event = '', session?: { access_token: string } | null) {
+  authSessionRevision++;
+  lastAuthEvent = { event, accessToken: session?.access_token || null };
+}
+
+// setSession may make a network request before saving. Permit its own single
+// Auth event, but do not open a profile if another session event occurred
+// while the installation was in flight.
+function confirmPasswordInstall(generation: number, revision: number, accessToken: string) {
+  const ownEvent = authSessionRevision === revision + 1 && lastAuthEvent?.accessToken === accessToken &&
+    (lastAuthEvent.event === 'SIGNED_IN' || lastAuthEvent.event === 'TOKEN_REFRESHED');
+  if (generation !== authGeneration || (authSessionRevision !== revision && !ownEvent)) {
+    throw new Error('Your session changed. Please sign in again.');
+  }
+}
 
 async function readDeliveryProfile(role: DeliveryRole, generation: number, sessionRevision: number, expectedProfileId?: string): Promise<User | RiderProfile | null> {
   const identity = await resolveDeliveryIdentity(supabase, role);
@@ -132,7 +147,9 @@ async function managerSignInAttempt(passwordCredentials?: { email: string; passw
       if (error) throw error;
       attemptRevision = authSessionRevision;
       if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
-      await signInManagerWithPassword(supabase, passwordCredentials.email, passwordCredentials.password);
+      await signInManagerWithPassword(supabase, passwordCredentials.email, passwordCredentials.password, () => {
+        if (authGeneration !== generation || authSessionRevision !== attemptRevision) throw new Error('Your session changed. Please sign in again.');
+      }, token => confirmPasswordInstall(generation, attemptRevision, token));
       attemptRevision = authSessionRevision;
     }
     if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
@@ -255,7 +272,9 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
       if (error) throw error;
       attemptRevision = authSessionRevision;
       if (generation !== authGeneration) throw new Error('Your session changed. Please try again.');
-      await createEmailPasswordAuth(supabase).signIn(address, password);
+      await createEmailPasswordAuth(supabase).signIn(address, password, () => {
+        if (generation !== authGeneration || attemptRevision !== authSessionRevision) throw new Error('Your session changed. Please try again.');
+      }, token => confirmPasswordInstall(generation, attemptRevision, token));
       attemptRevision = authSessionRevision;
       if (generation !== authGeneration) throw new Error('Your session changed. Please try again.');
       const profile = await readDeliveryProfile(role, generation, attemptRevision);

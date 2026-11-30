@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
+import { createPasswordSignInHandler } from '../api/password-signin.js';
 
 const migration = await readFile(new URL('../supabase/migrations/20261130000300_rider_server_guard.sql', import.meta.url), 'utf8');
 const step1 = await readFile(new URL('../supabase/migrations/20261130000200_step1_auth_links.sql', import.meta.url), 'utf8');
@@ -19,6 +21,14 @@ const linkJwt = (email, method) => JSON.stringify({ email, app_metadata: { provi
 
 async function as(db, role, id = '', claims = '{}') {
   await db.exec(`reset role; set role ${role}; select set_config('request.jwt.claim.sub', '${id}', false); select set_config('request.jwt.claims', '${claims}', false);`);
+}
+
+const hash = value => createHash('sha256').update(value).digest('hex');
+const attempt = (email, device = 'device', ip = 'ip') => ({ id: randomUUID(), email,
+  emailKey: hash(`email:${email.trim().toLowerCase()}`), deviceKey: hash(`device:${device}`), ipKey: hash(`ip:${ip}`) });
+async function guard(db, phase, input) {
+  return (await db.query('select * from public.password_signin_guard($1,$2,$3,$4,$5,$6)',
+    [phase, input.id, input.email, input.emailKey, input.deviceKey, input.ipKey])).rows[0];
 }
 
 async function setup({ applyMigration = true } = {}) {
@@ -182,7 +192,7 @@ test('documented rollback quarantines retained private evidence and can be safel
     const paths = await uploadPair(db, ids.pending, 99);
     await submitProof(db, 'pending', paths);
     await as(db, 'service_role');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'recovery');
+    assert.deepEqual(await guard(db, 'begin', attempt('pending@example.test')), { allowed: true, google_only: false });
     await db.exec('reset role');
     const rollback = await readFile(new URL('../docs/rollback.md', import.meta.url), 'utf8');
     const section = rollback.split('## PR #8 rider server guard rollback (not applied)')[1];
@@ -192,14 +202,15 @@ test('documented rollback quarantines retained private evidence and can be safel
     const restored = (await db.query("select pg_get_functiondef('public.submit_step2_rider_application(text,text)'::regprocedure) as definition, has_function_privilege('authenticated','public.submit_step2_rider_application(text,text)','execute') as auth_grant, has_function_privilege('anon','public.submit_step2_rider_application(text,text)','execute') as anon_grant")).rows[0];
     assert.match(restored.definition, /update public\.users u set role='rider', status='pending', vehicle_type=/);
     assert.equal(restored.auth_grant, true); assert.equal(restored.anon_grant, false);
-    for (const signature of ['public.resolve_delivery_identity(text)', 'public.password_registration_identity()', 'public.password_setup_action(text,text)',
-      'public.prepare_password_recovery(text,text)', 'public.password_setup_identity(text)', 'public.signup_confirmation_identity()']) {
+    for (const signature of ['public.resolve_delivery_identity(text)', 'public.password_registration_identity()',
+      'public.password_signin_guard(text,uuid,text,text,text,text)', 'public.signup_confirmation_identity()']) {
       assert.equal((await db.query('select to_regprocedure($1) as procedure', [signature])).rows[0].procedure, null);
     }
     assert.notEqual((await db.query("select to_regprocedure('deliveryboys_rider_guard.has_delivery_session()') as procedure")).rows[0].procedure, null);
     assert.equal((await db.query("select count(*)::int n from pg_trigger where tgname in ('deliveryboys_pr8_held_profile','deliveryboys_pr8_held_binding') and not tgisinternal")).rows[0].n, 2);
     assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.profile_bindings')).rows[0].n, 1);
-    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_recovery_pins')).rows[0].n, 1);
+    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_signin_limits')).rows[0].n, 3);
+    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_signin_attempts')).rows[0].n, 1);
     assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.verification_submissions')).rows[0].n, 1);
     assert.equal((await db.query("select public from storage.buckets where id='rider-verification'")).rows[0].public, false);
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
@@ -221,7 +232,7 @@ test('documented rollback quarantines retained private evidence and can be safel
     await db.exec('reset role');
     await db.exec(migration);
     await as(db, 'service_role');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'recovery');
+    assert.deepEqual(await guard(db, 'begin', attempt('pending@example.test')), { allowed: true, google_only: false });
     await as(db, 'anon');
     await assert.rejects(db.query("update public.users set role='manager' where id='pending'"), /manager/);
     assert.equal((await db.query("select count(*)::int n from pg_policies where schemaname='public'")).rows[0].n, 2);
@@ -690,21 +701,13 @@ test('known historical identity-link tables, RPCs and link overloads abort the w
   }
 });
 
-test('incompatible pre-existing hold or recovery tables abort atomically', async () => {
+test('incompatible pre-existing hold tables abort atomically', async () => {
   const alternatives = [
     { sql: `create table deliveryboys_rider_guard.legacy_profile_emails (
         app_user_id text primary key references public.users(id) on delete restrict,
         app_role text not null, initial_email text)`, error: /Incompatible legacy profile hold table/ },
     { sql: `create table deliveryboys_rider_guard.legacy_profile_emails (
         app_user_id text primary key, app_role text, initial_email text)`, error: /Incompatible legacy profile hold table/ },
-    { sql: `create table deliveryboys_rider_guard.password_recovery_pins (
-        app_role text not null, email text not null, auth_user_id uuid not null, app_user_id text not null,
-        created_at timestamptz not null default now(), primary key(app_role,email))`, error: /Incompatible password recovery continuity table/ },
-    { sql: `create table deliveryboys_rider_guard.password_recovery_pins (
-        app_role text not null, email text not null, auth_user_id uuid not null,
-        app_user_id text not null references public.users(id) on delete cascade,
-        created_at timestamptz not null default now(), primary key(app_role,email),
-        unique(app_role,auth_user_id), unique(app_role,app_user_id))`, error: /Incompatible password recovery continuity table/ },
   ];
   for (const alternative of alternatives) {
     const db = await setup({ applyMigration: false });
@@ -714,6 +717,33 @@ test('incompatible pre-existing hold or recovery tables abort atomically', async
       await db.exec('rollback');
       assert.equal((await db.query("select count(*)::int n from information_schema.columns where table_schema='public' and table_name='users' and column_name='onboarding_completed'")).rows[0].n, 0);
       assert.equal((await db.query("select auth_user_id from public.users where id='legacy'")).rows[0].auth_user_id, null);
+      assert.equal((await db.query("select count(*)::int n from public.users")).rows[0].n, 5);
+    } finally { await db.close(); }
+  }
+});
+
+test('old recovery gates, client service-role membership and incompatible rate tables abort atomically', async () => {
+  const alternatives = [
+    { sql: 'create function public.password_setup_action(text,text) returns text language sql as $$select \'review\'::text$$', error: /Obsolete password recovery draft/ },
+    { sql: 'create schema deliveryboys_rider_guard; create table deliveryboys_rider_guard.password_recovery_pins(id text)', error: /Obsolete password recovery draft/ },
+    { sql: 'grant service_role to anon', error: /Client roles must not inherit/ },
+    { sql: `create schema deliveryboys_rider_guard; create table deliveryboys_rider_guard.password_signin_limits (
+        kind text not null, key_hash text not null, window_started timestamptz not null,
+        attempts integer not null, primary key(key_hash,kind))`, error: /Incompatible password sign-in guard tables/ },
+    { sql: `create schema deliveryboys_rider_guard; create table deliveryboys_rider_guard.password_signin_attempts (
+        attempt_id uuid not null, email_key text not null, device_key text not null, ip_key text not null,
+        expires_at timestamptz not null, primary key(email_key))`, error: /Incompatible password sign-in guard tables/ },
+    { sql: `create schema deliveryboys_rider_guard; create table deliveryboys_rider_guard.password_signin_limits (
+        kind text not null, key_hash text not null, window_started timestamptz not null,
+        attempts bigint not null, primary key(kind,key_hash))`, error: /Incompatible password sign-in guard tables/ },
+  ];
+  for (const alternative of alternatives) {
+    const db = await setup({ applyMigration: false });
+    try {
+      await db.exec(alternative.sql);
+      await assert.rejects(db.exec(migration), alternative.error);
+      await db.exec('rollback');
+      assert.equal((await db.query("select count(*)::int n from information_schema.columns where table_schema='public' and table_name='users' and column_name='onboarding_completed'")).rows[0].n, 0);
       assert.equal((await db.query("select count(*)::int n from public.users")).rows[0].n, 5);
     } finally { await db.close(); }
   }
@@ -729,14 +759,10 @@ test('a pre-existing nullable onboarding column fails closed for a null value', 
     await db.exec(migration);
     await as(db, 'authenticated', ids.pending, passwordJwt('pending@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account onboarding needs review/);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','pending@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'review');
     await as(db, 'authenticated', customerAuth, passwordJwt('customer@example.test'));
     await assert.rejects(db.query("select public.submit_step2_rider_application('car','GH-1')"), /Complete onboarding first/);
     await db.exec('reset role');
     assert.equal((await db.query("select onboarding_completed from public.users where id='pending'")).rows[0].onboarding_completed, null);
-    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_recovery_pins')).rows[0].n, 0);
   } finally { await db.close(); }
 });
 
@@ -852,9 +878,6 @@ test('dangling or wrong-role links are held even if an Auth UUID later reappears
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []);
     await assert.rejects(db.query('select * from public.link_auth_user()'), /Account needs review/);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','orphan-public@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','orphan-private@example.test') action")).rows[0].action, 'review');
     await db.exec('reset role');
     await assert.rejects(db.query("update public.users set auth_user_id=$1 where id='orphan-public'", [ids.signup]), /Account needs review/);
     await assert.rejects(db.query("update deliveryboys_rider_guard.profile_bindings set auth_user_id=$1 where app_user_id='orphan-private'", [ids.signup]), /Account needs review/);
@@ -880,10 +903,9 @@ test('held profiles cannot be bound by password, signup, Google, link RPC or rec
     assert.equal((await db.query(`select count(*)::int n from pg_trigger t join pg_class c on c.oid=t.tgrelid
       join pg_namespace n on n.oid=c.relnamespace where n.nspname='auth' and c.relname in ('users','identities') and not t.tgisinternal`)).rows[0].n, 0);
     await db.query("insert into auth.identities(user_id,provider) values ($1,'google')", [login]);
-    await db.query("update auth.users set email_confirmed_at=now(),encrypted_password=null where id=$1", [login]);
+    // Simulate Auth confirming the email and accepting an independent reset.
+    await db.query("update auth.users set email_confirmed_at=now(),encrypted_password='new-hash-after-recovery' where id=$1", [login]);
     const authBeforeAppCalls = (await db.query('select * from auth.users where id=$1', [login])).rows[0];
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
     await as(db, 'authenticated', login, passwordJwt('historical@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
     await assert.rejects(db.query("select * from public.register_direct_rider('X','historical@example.test',null,'car','GH-1',null,null)"), /Account needs review/);
@@ -892,10 +914,10 @@ test('held profiles cannot be bound by password, signup, Google, link RPC or rec
     await assert.rejects(db.query("select * from public.begin_google_rider_onboarding()"), /Account needs review/);
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
     await as(db, 'authenticated', login, setupJwt('historical@example.test'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
+    assert.equal((await db.query('select public.my_user_id() id')).rows[0].id, null);
+    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
     await assert.rejects(db.query("select public.save_signup_name('Changed')"), /Verified sign-in required/);
     await as(db, 'authenticated', login, linkJwt('historical@example.test', 'email/signup'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
     assert.deepEqual((await db.query('select * from public.password_registration_identity()')).rows, []);
     await db.exec('reset role');
     assert.deepEqual((await db.query("select * from public.users where id='legacy'")).rows[0], before);
@@ -936,9 +958,6 @@ test('same-role signup is blocked by a held profile while another role remains a
     assert.deepEqual((await db.query('select * from public.begin_google_customer_onboarding()')).rows[0],
       { profile_id: customer.id, needs_onboarding: false });
     await assert.rejects(db.query('select * from public.begin_google_rider_onboarding()'), /Account needs review/);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('customer','historical@example.test') action")).rows[0].action, 'recovery');
-    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
     await db.exec('reset role');
     assert.equal((await db.query("select auth_user_id from public.users where id='legacy'")).rows[0].auth_user_id, null);
     assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.profile_bindings where app_user_id='legacy'")).rows[0].n, 0);
@@ -958,159 +977,179 @@ test('an email changed before migration is still held and a phone-only profile h
     await as(db, 'authenticated', login, passwordJwt('changed-before@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
     await assert.rejects(db.query("select * from public.register_direct_rider('R','changed-before@example.test',null,'car','GH-1',null,null)"), /Account needs review/);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','changed-before@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.password_setup_action('rider','+2339') action")).rows[0].action, 'unavailable');
     await db.exec('reset role');
     await assert.rejects(db.query("update public.users set email='phone@example.test' where id='phone-only'"), /Account needs review/);
     assert.equal((await db.query("select auth_user_id from public.users where id='phone-only'")).rows[0].auth_user_id, null);
   } finally { await db.close(); }
 });
 
-test('recovery preparation requires one already-confirmed Auth email and rejects ambiguous Auth matches', async () => {
-  const db = await setup({ applyMigration: false });
-  try {
-    await db.query(`insert into public.users(id,role,name,email,status,availability,auth_user_id)
-      values('unconfirmed-linked','rider','Unconfirmed','unconfirmed@example.test','pending','offline',$1)`, [ids.unconfirmed]);
-    await db.exec(migration);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','unconfirmed@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','unconfirmed@example.test') action")).rows[0].action, 'review');
-    await as(db, 'authenticated', ids.unconfirmed, setupJwt('unconfirmed@example.test'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
-    await db.exec('reset role');
-    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_recovery_pins')).rows[0].n, 0);
-
-    // Confirmation is an external Auth action, not performed by this migration.
-    await db.query('update auth.users set email_confirmed_at=now() where id=$1', [ids.unconfirmed]);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','unconfirmed@example.test') action")).rows[0].action, 'recovery');
-    await db.exec("reset role; insert into auth.users(id,email) values ('77777777-7777-4777-8777-777777777777','UNCONFIRMED@example.test')");
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','unconfirmed@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','unconfirmed@example.test') action")).rows[0].action, 'review');
-    await as(db, 'authenticated', ids.unconfirmed, setupJwt('unconfirmed@example.test'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
-  } finally { await db.close(); }
-});
-
-test('account lookup is server-only and bound recovery retries preserve the same Auth/profile link', async () => {
+test('the two-phase guard is private, consumes a reservation and checks the real current password and identities', async () => {
   const db = await setup();
   try {
-    for (const role of ['anon','authenticated']) {
+    const fresh = attempt('pending@example.test');
+    for (const role of ['anon', 'authenticated']) {
       await as(db, role, role === 'authenticated' ? ids.pending : '', passwordJwt('pending@example.test'));
-      await assert.rejects(db.query("select public.password_setup_action('rider','pending@example.test')"), /permission denied/);
-      await assert.rejects(db.query("select public.prepare_password_recovery('rider','pending@example.test')"), /permission denied/);
-      await assert.rejects(db.query('select * from deliveryboys_rider_guard.password_recovery_pins'), /permission denied/);
+      await assert.rejects(guard(db, 'begin', fresh), /permission denied/);
+      await assert.rejects(db.query('select * from deliveryboys_rider_guard.password_signin_limits'), /permission denied/);
     }
-    await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/); // no prepared link
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','pending@example.test') action")).rows[0].action, 'recovery');
-    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.password_setup_action('rider','missing@example.test') action")).rows[0].action, 'unavailable');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','historical@example.test') action")).rows[0].action, 'review');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'recovery');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'recovery');
-    await assert.rejects(db.query('select * from deliveryboys_rider_guard.password_recovery_pins'), /permission denied/);
-    await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test'));
-    for (let attempt = 0; attempt < 2; attempt++) {
-      assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows,
-        [{ auth_user_id: ids.pending, email: 'pending@example.test', profile_id: 'pending' }]);
-    }
-    await assert.rejects(db.query("select * from public.password_setup_identity('customer')"), /Account needs review/);
-    assert.equal((await db.query('select public.my_user_id() id')).rows[0].id, null);
-    assert.equal((await db.query('select public.is_manager() allowed')).rows[0].allowed, false);
-    await assert.rejects(db.query("select public.save_signup_name('Recovery')"), /Verified sign-in required/);
-    await assert.rejects(db.query("select public.submit_step2_rider_application('car','GH-1')"), /Verified sign-in required/);
     await db.exec('reset role');
-    assert.equal((await db.query("select auth_user_id from public.users where id='pending'")).rows[0].auth_user_id, ids.pending);
-    assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.profile_bindings where app_user_id='pending'")).rows[0].n, 0);
-    assert.deepEqual((await db.query('select app_role,email,auth_user_id,app_user_id from deliveryboys_rider_guard.password_recovery_pins')).rows,
-      [{ app_role: 'rider', email: 'pending@example.test', auth_user_id: ids.pending, app_user_id: 'pending' }]);
+    for (const signature of ['public.password_setup_action(text,text)', 'public.prepare_password_recovery(text,text)', 'public.password_setup_identity(text)']) {
+      assert.equal((await db.query('select to_regprocedure($1) p', [signature])).rows[0].p, null);
+    }
+    assert.equal((await db.query("select to_regclass('deliveryboys_rider_guard.password_recovery_pins') p")).rows[0].p, null);
+    await as(db, 'service_role');
+    assert.deepEqual(await guard(db, 'failed', fresh), { allowed: false, google_only: false }); // no reservation
+    assert.deepEqual(await guard(db, 'begin', fresh), { allowed: true, google_only: false }); // never discloses
+    assert.deepEqual(await guard(db, 'failed', fresh), { allowed: true, google_only: true });
+    assert.deepEqual(await guard(db, 'failed', fresh), { allowed: false, google_only: false }); // consumed
+    const tied = attempt('pending@example.test');
+    assert.equal((await guard(db, 'begin', tied)).allowed, true);
+    assert.deepEqual(await guard(db, 'failed', { ...tied, deviceKey: hash('other-device') }), { allowed: false, google_only: false });
+    assert.deepEqual(await guard(db, 'failed', tied), { allowed: true, google_only: true });
+    const complete = attempt('pending@example.test');
+    assert.deepEqual(await guard(db, 'begin', complete), { allowed: true, google_only: false });
+    assert.deepEqual(await guard(db, 'complete', complete), { allowed: true, google_only: false });
+    const expired = attempt('pending@example.test');
+    assert.equal((await guard(db, 'begin', expired)).allowed, true);
+    await db.exec('reset role');
+    await db.query("update deliveryboys_rider_guard.password_signin_attempts set expires_at=now()-interval '1 second' where attempt_id=$1", [expired.id]);
+    await as(db, 'service_role');
+    assert.deepEqual(await guard(db, 'failed', expired), { allowed: false, google_only: false });
+    await db.exec('reset role');
+    // Expired rows are ignored immediately and later pruned by bounded cleanup.
+    assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.password_signin_attempts where attempt_id=$1', [expired.id])).rows[0].n, 1);
+    await as(db, 'service_role');
+
+    // Recheck after the failed Auth call, not just at reservation time: a
+    // Google identity plus a newly established password is not Google-only.
+    const changed = attempt('pending@example.test');
+    assert.equal((await guard(db, 'begin', changed)).allowed, true);
+    await db.exec(`reset role; update auth.users set encrypted_password='stored-hash' where id='${ids.pending}'`);
+    await as(db, 'service_role');
+    assert.deepEqual(await guard(db, 'failed', changed), { allowed: true, google_only: false });
+    await db.exec(`reset role; update auth.users set encrypted_password=null where id='${ids.pending}';
+      insert into auth.identities(user_id,provider) values ('${ids.pending}','email');`);
+    await as(db, 'service_role');
+    const mixed = attempt('pending@example.test');
+    await guard(db, 'begin', mixed);
+    assert.equal((await guard(db, 'failed', mixed)).google_only, false);
+    const unconfirmed = attempt('unconfirmed@example.test');
+    await guard(db, 'begin', unconfirmed);
+    assert.equal((await guard(db, 'failed', unconfirmed)).google_only, false);
+    const missing = attempt('nobody@example.test');
+    await guard(db, 'begin', missing);
+    assert.equal((await guard(db, 'failed', missing)).google_only, false);
+    await db.exec(`reset role; insert into auth.users(id,email,email_confirmed_at) values
+      ('77777777-7777-4777-8777-777777777777','PENDING@example.test',now())`);
+    await as(db, 'service_role');
+    const duplicate = attempt('pending@example.test');
+    await guard(db, 'begin', duplicate);
+    assert.equal((await guard(db, 'failed', duplicate)).google_only, false);
   } finally { await db.close(); }
 });
 
-test('a recovery retry refuses a replaced profile, Auth login or email from another operation', async () => {
-  const replacementAuth = '77777777-7777-4777-8777-777777777777';
-  for (const change of ['profile', 'auth', 'email']) {
-    const db = await setup();
-    let currentAuth = ids.pending;
-    let currentEmail = 'pending@example.test';
-    try {
-      await as(db, 'service_role');
-      assert.equal((await db.query("select public.prepare_password_recovery('rider','pending@example.test') action")).rows[0].action, 'recovery');
-      await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test'));
-      assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows,
-        [{ auth_user_id: ids.pending, email: 'pending@example.test', profile_id: 'pending' }]);
-
-      // Model unrelated changes after a failed password update. The recovery
-      // operation itself must not bind or follow any replacement tuple.
-      if (change === 'profile') {
-        await as(db, 'authenticated', ids.manager, jwt('support.deliveryboysgh@gmail.com'));
-        await db.query("update public.users set role='customer' where id='pending'");
-        await as(db, 'authenticated', ids.pending, passwordJwt('pending@example.test'));
-        const row = (await db.query("select id from public.register_direct_rider('Replacement','pending@example.test',null,'car','GH-1',null,null)")).rows[0];
-        assert.notEqual(row.id, 'pending');
-      } else if (change === 'auth') {
-        await db.exec(`reset role; update auth.users set email='old-login@example.test' where id='${ids.pending}';
-          insert into auth.users(id,email,email_confirmed_at) values ('${replacementAuth}','pending@example.test',now());
-          update public.users set auth_user_id='${replacementAuth}' where id='pending';`);
-        currentAuth = replacementAuth;
-      } else {
-        await db.exec(`reset role; update auth.users set email='changed@example.test' where id='${ids.pending}';
-          update public.users set email='changed@example.test' where id='pending';`);
-        currentEmail = 'changed@example.test';
-      }
-      await as(db, 'service_role');
-      assert.equal((await db.query("select public.password_setup_action('rider',$1) action", [currentEmail])).rows[0].action, 'review', change);
-      assert.equal((await db.query("select public.prepare_password_recovery('rider',$1) action", [currentEmail])).rows[0].action, 'review', change);
-      await as(db, 'authenticated', currentAuth, setupJwt(currentEmail));
-      await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
-      await db.exec('reset role');
-      assert.deepEqual((await db.query('select app_role,email,auth_user_id,app_user_id from deliveryboys_rider_guard.password_recovery_pins')).rows,
-        [{ app_role: 'rider', email: 'pending@example.test', auth_user_id: ids.pending, app_user_id: 'pending' }]);
-    } finally { await db.close(); }
-  }
-});
-
-test('recovery identity rejects mixed, wrong-method and mismatched account sessions', async () => {
+test('the HTTP sign-in and real SQL guard together disclose Google-only only after Auth rejects the password', async () => {
   const db = await setup();
   try {
     await as(db, 'service_role');
-    assert.equal((await db.query("select public.prepare_password_recovery('rider','other@example.test') action")).rows[0].action, 'recovery');
-    for (const methods of [['recovery','password'], ['recovery','oauth'], ['email/signup'], ['magiclink'], ['otp'], ['password']]) {
-      await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test', methods));
-      await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
+    const calls = [];
+    const client = { async rpc(name, args) {
+      calls.push(args.p_phase); assert.equal(name, 'password_signin_guard');
+      const data = (await db.query('select * from public.password_signin_guard($1,$2,$3,$4,$5,$6)',
+        [args.p_phase, args.p_attempt_id, args.p_email, args.p_email_key, args.p_device_key, args.p_ip_key])).rows;
+      return { data, error: null };
+    } };
+    const handler = createPasswordSignInHandler({ client, authUrl: 'https://project.supabase.test', authKey: 'service-role-key-is-long-enough-for-the-test', isVercel: true,
+      fetchImpl: async (_url, options) => { calls.push('auth:' + JSON.parse(options.body).password); return { ok: false, status: 400,
+        headers: { get: () => null }, async json() { return { code: 'invalid_credentials' }; } }; } });
+    async function request() {
+      const res = { headers: {}, setHeader(k,v) { this.headers[k] = v; }, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+      await handler({ method: 'POST', body: { email: 'pending@example.test', password: 'wrong' }, headers: { 'x-vercel-forwarded-for': '198.51.100.7' } }, res);
+      return res;
     }
-    await as(db, 'authenticated', ids.other, setupJwt('pending@example.test'));
-    assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows,
-      [{ auth_user_id: ids.other, email: 'other@example.test', profile_id: 'other' }]); // signed token's forged email is ignored
-    await db.exec('reset role');
-    assert.equal((await db.query("select auth_user_id from public.users where id='pending'")).rows[0].auth_user_id, ids.pending);
+    const google = await request();
+    assert.equal(google.code, 401); assert.equal(google.body.message, 'This account uses Google. Sign in with Google.');
+    assert.deepEqual(calls, ['begin', 'auth:wrong', 'failed']);
+    await db.exec(`reset role; update auth.users set encrypted_password='set-password' where id='${ids.pending}'`);
+    await as(db, 'service_role'); calls.length = 0;
+    const linked = await request();
+    assert.equal(linked.body.message, 'Email or password sign-in failed. Check your credentials and try again.');
+    assert.deepEqual(calls, ['begin', 'auth:wrong', 'failed']);
+    for (let i = 0; i < 8; i++) assert.equal((await request()).code, 401);
+    calls.length = 0;
+    const blocked = await request();
+    assert.equal(blocked.code, 429);
+    assert.deepEqual(calls, ['begin']); // no Auth call or provider disclosure after the limit
   } finally { await db.close(); }
 });
 
-test('ambiguous profiles and conflicting Auth bindings fail closed for setup and delivery sign-in', async () => {
+test('sign-in limits persist across requests per email, device and IP and reset after the window', async () => {
+  const db = await setup();
+  try {
+    await as(db, 'service_role');
+    for (let i = 0; i < 10; i++) {
+      assert.deepEqual(await guard(db, 'begin', attempt('victim@example.test', `email-device-${i}`, `email-ip-${i}`)), { allowed: true, google_only: false });
+    }
+    assert.deepEqual(await guard(db, 'begin', attempt('Victim@Example.test', 'new-device', 'new-ip')), { allowed: false, google_only: false });
+    for (let i = 0; i < 30; i++) {
+      assert.equal((await guard(db, 'begin', attempt(`device-${i}@example.test`, 'same-device', `device-ip-${i}`))).allowed, true);
+    }
+    assert.equal((await guard(db, 'begin', attempt('device-last@example.test', 'same-device', 'device-ip-last'))).allowed, false);
+    for (let i = 0; i < 100; i++) {
+      assert.equal((await guard(db, 'begin', attempt(`ip-${i}@example.test`, `ip-device-${i}`, 'same-ip'))).allowed, true, `ip attempt ${i}`);
+    }
+    assert.equal((await guard(db, 'begin', attempt('ip-last@example.test', 'ip-device-last', 'same-ip'))).allowed, false);
+    await db.exec('reset role');
+    const emailKey = attempt('victim@example.test').emailKey;
+    await db.query("update deliveryboys_rider_guard.password_signin_limits set window_started=clock_timestamp()-interval '16 minutes' where kind='email' and key_hash=$1", [emailKey]);
+    await as(db, 'service_role');
+    assert.equal((await guard(db, 'begin', attempt('victim@example.test', 'fresh-device', 'fresh-ip'))).allowed, true);
+    await db.exec('reset role');
+    assert.equal((await db.query("select attempts from deliveryboys_rider_guard.password_signin_limits where kind='email' and key_hash=$1", [emailKey])).rows[0].attempts, 1);
+    assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.password_signin_limits where key_hash !~ '^[0-9a-f]{64}$'")).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('email-password and Google of the same Auth user resolve to one customer profile in either order', async () => {
+  const db = await setup();
+  try {
+    await db.exec(`update auth.users set encrypted_password='password-hash' where id='${ids.signup}';
+      insert into auth.identities(user_id,provider) values ('${ids.signup}','email');`);
+    await as(db, 'authenticated', ids.signup, passwordJwt('signup@example.test'));
+    const customer = (await db.query("select id from public.register_direct_customer('Ada','signup@example.test',null)")).rows[0].id;
+    await as(db, 'authenticated', ids.signup, jwt('signup@example.test'));
+    assert.deepEqual((await db.query('select * from public.begin_google_customer_onboarding()')).rows[0],
+      { profile_id: customer, needs_onboarding: false });
+    assert.equal((await db.query("select profile_id from public.resolve_delivery_identity('customer')")).rows[0].profile_id, customer);
+    await db.exec(`reset role; update auth.users set email_confirmed_at=now() where id='${ids.unconfirmed}'`);
+    await as(db, 'authenticated', ids.unconfirmed, jwt('unconfirmed@example.test'));
+    const googleFirst = (await db.query('select * from public.begin_google_customer_onboarding()')).rows[0].profile_id;
+    await db.query("select * from public.complete_google_customer_onboarding('Google First',null)");
+    // Model Auth adding the email identity/password to that same Auth ID.
+    await db.exec(`reset role; update auth.users set encrypted_password='new-hash' where id='${ids.unconfirmed}';
+      insert into auth.identities(user_id,provider) values ('${ids.unconfirmed}','email')`);
+    await as(db, 'authenticated', ids.unconfirmed, passwordJwt('unconfirmed@example.test'));
+    assert.equal((await db.query("select profile_id from public.resolve_delivery_identity('customer')")).rows[0].profile_id, googleFirst);
+    await db.exec('reset role');
+    for (const email of ['signup@example.test', 'unconfirmed@example.test']) {
+      assert.equal((await db.query('select count(*)::int n from auth.users where lower(email)=$1', [email])).rows[0].n, 1);
+      assert.equal((await db.query("select count(*)::int n from public.users where role='customer' and lower(email)=$1", [email])).rows[0].n, 1);
+    }
+  } finally { await db.close(); }
+});
+
+test('ambiguous profiles and conflicting Auth bindings fail closed for delivery sign-in', async () => {
   const db = await setup();
   try {
     await db.exec(`insert into public.users(id,role,name,email,status,availability)
       values ('duplicate','rider','Duplicate','APPROVED@example.test','pending','offline')`);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'unavailable');
     await as(db, 'authenticated', ids.approved, passwordJwt('approved@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /needs review/);
-    await as(db, 'authenticated', ids.approved, linkJwt('approved@example.test', 'recovery'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /needs review/);
     await db.exec(`reset role; delete from public.users where id='duplicate';
       insert into deliveryboys_rider_guard.profile_bindings(app_user_id,auth_user_id,app_role,completed_at)
       values('approved','${ids.other}','rider',now())`);
-    await as(db, 'service_role');
-    assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'review');
     await as(db, 'authenticated', ids.approved, passwordJwt('approved@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /needs review/);
-    await as(db, 'authenticated', ids.approved, linkJwt('approved@example.test', 'recovery'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /needs review/);
   } finally { await db.close(); }
 });
 

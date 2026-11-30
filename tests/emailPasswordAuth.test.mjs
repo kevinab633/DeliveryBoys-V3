@@ -1,42 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { createEmailPasswordAuth, exchangePasswordSetupLink, requestPasswordSetup, setPasswordFromEmailLink } from '../src/lib/emailPasswordAuth.ts';
+import { createEmailPasswordAuth, guardedPasswordSignIn, openPasswordRecoveryLink, requestPasswordSetup, setPasswordFromEmailLink } from '../src/lib/emailPasswordAuth.ts';
 
-const setupIdentity = { authUserId: 'auth-1', profileId: 'profile-1', email: 'rider@example.test' };
+function jsonResponse(status, payload) {
+  return { status, ok: status >= 200 && status < 300, async json() { return payload; } };
+}
 
-test('email auth does not accept or send an application role', async () => {
+test('signup and guarded sign-in use email and do not send an application role', async () => {
+  const oldFetch = globalThis.fetch;
   const calls = [];
+  globalThis.fetch = async (url, options) => { calls.push(['fetch', url, JSON.parse(options.body), options.credentials]); return jsonResponse(200, { access_token: 'access', refresh_token: 'refresh' }); };
   const auth = createEmailPasswordAuth({ auth: {
     signUp: async x => { calls.push(['signup', x]); return { data: { session: null }, error: null }; },
-    signInWithPassword: async x => { calls.push(['signin', x]); return { data: {}, error: null }; },
-    resetPasswordForEmail: async (email, options) => { calls.push(['reset', email, options]); return { data: {}, error: null }; },
+    setSession: async x => { calls.push(['session', x]); return { data: { user: { id: 'u' } }, error: null }; },
   } });
-  const generatedValue = crypto.randomUUID();
-  await auth.signUp(' Customer@Example.test ', generatedValue, 'https://example.test/auth/login', 'Typed Name');
-  await auth.signIn(' Customer@Example.test ', generatedValue);
-  await auth.resetPassword(' Customer@Example.test ', 'https://example.test/auth/reset');
-  assert.deepEqual(calls, [
-    ['signup', { email: 'customer@example.test', password: generatedValue, options: { emailRedirectTo: 'https://example.test/auth/login', data: { full_name: 'Typed Name' } } }],
-    ['signin', { email: 'customer@example.test', password: generatedValue }],
-    ['reset', 'customer@example.test', { redirectTo: 'https://example.test/auth/reset' }],
-  ]);
+  try {
+    await auth.signUp(' Customer@Example.test ', 'password-123', 'https://example.test/auth/confirm', 'Typed Name');
+    await auth.signIn(' Customer@Example.test ', 'password-123');
+    assert.deepEqual(calls, [
+      ['signup', { email: 'customer@example.test', password: 'password-123', options: { emailRedirectTo: 'https://example.test/auth/confirm', data: { full_name: 'Typed Name' } } }],
+      ['fetch', '/api/password-signin', { email: 'customer@example.test', password: 'password-123' }, 'same-origin'],
+      ['session', { access_token: 'access', refresh_token: 'refresh' }],
+    ]);
+  } finally { globalThis.fetch = oldFetch; }
 });
 
-test('customer-only email flows send the support address to the dedicated manager sign-in page', async () => {
+test('support email remains manager-only for customer/rider signup and sign-in', async () => {
   const auth = createEmailPasswordAuth({ auth: {} });
-  const generatedValue = crypto.randomUUID();
-  await assert.rejects(auth.signUp('SUPPORT.DELIVERYBOYSGH@GMAIL.COM', generatedValue, 'https://example.test', 'Name'), /manager sign-in/);
-  await assert.rejects(auth.signIn('support.deliveryboysgh@gmail.com', generatedValue), /manager sign-in/);
-  await assert.rejects(auth.resetPassword('support.deliveryboysgh@gmail.com', 'https://example.test'), /manager sign-in/);
+  await assert.rejects(auth.signUp('SUPPORT.DELIVERYBOYSGH@GMAIL.COM', 'long-password', 'https://example.test', 'Name'), /manager sign-in/);
+  await assert.rejects(auth.signIn('support.deliveryboysgh@gmail.com', 'long-password'), /manager sign-in/);
 });
 
-test('signup requires email and a password; the optional phone is metadata, never an Auth identifier', async () => {
+test('signup requires email and a password; phone is optional contact metadata', async () => {
   const calls = [];
-  const client = { auth: { async signUp(args) { calls.push(args); return { data: { user: { id: 'u' }, session: null }, error: null }; } } };
-  const auth = createEmailPasswordAuth(client);
+  const auth = createEmailPasswordAuth({ auth: { async signUp(args) { calls.push(args); return { data: { user: { id: 'u' }, session: null }, error: null }; } } });
   await assert.rejects(auth.signUp('+233201234567', 'very-secret', 'https://example.test/auth/confirm', 'Rider'), /valid email/);
   await assert.rejects(auth.signUp('rider@example.test', '', 'https://example.test/auth/confirm', 'Rider'), /at least 8/);
+  await assert.rejects(auth.signUp('rider@example.test', 'x'.repeat(1025), 'https://example.test/auth/confirm', 'Rider'), /no more than 1024/);
   await auth.signUp('rider@example.test', 'very-secret', 'https://example.test/auth/confirm', 'Rider', { role: 'rider', phone: '+233201234567', vehicleType: 'car', vehiclePlate: 'GH-1' });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].email, 'rider@example.test');
@@ -54,120 +54,94 @@ test('signup refuses and ends an autoconfirmed session', async () => {
   assert.deepEqual(calls, [{ scope: 'local' }]);
 });
 
-function mockStorage() {
-  const values = new Map();
-  return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) };
-}
-
-test('setup uses a generic server endpoint, not an anonymous account lookup or browser-selected Auth password', async () => {
-  const oldFetch = globalThis.fetch; const oldStorage = globalThis.localStorage;
-  const storage = mockStorage(); globalThis.localStorage = storage;
-  const calls = [];
-  globalThis.fetch = async (url, options) => {
-    calls.push([url, JSON.parse(options.body)]);
-    return { ok: true, async json() { return { message: 'If an eligible profile exists, check your inbox.' }; } };
-  };
+test('failed sign-in preserves only the approved messages; no session is installed', async () => {
+  const oldFetch = globalThis.fetch;
+  let installed = 0;
+  const client = { auth: { async setSession() { installed++; return { data: {}, error: null }; } } };
   try {
-    await requestPasswordSetup(' Rider@Example.test ', 'rider');
-    const [url, body] = calls[0];
-    assert.equal(url, '/api/password-setup');
-    assert.deepEqual(Object.keys(body).sort(), ['action','challenge','email','flow','role']);
-    assert.equal(body.email, 'rider@example.test'); assert.equal(body.role, 'rider');
-    assert.match(body.challenge, /^[A-Za-z0-9_-]{43}$/);
-    const saved = JSON.parse(storage.getItem('deliveryboys-password-setup:' + body.flow));
-    assert.equal(createHash('sha256').update(saved.verifier).digest('base64url'), body.challenge);
-    assert.notEqual(saved.verifier, body.challenge);
-    assert.equal(body.password, undefined); assert.equal(body.phone, undefined);
-    await requestPasswordSetup('support.deliveryboysgh@gmail.com', 'customer'); // same generic result, no lookup
-    assert.equal(calls.length, 2);
-  } finally { globalThis.fetch = oldFetch; globalThis.localStorage = oldStorage; }
+    for (const [status, message, expected] of [
+      [401, 'This account uses Google. Sign in with Google.', 'This account uses Google. Sign in with Google.'],
+      [401, 'private database details', 'Email or password sign-in failed. Check your credentials and try again.'],
+      [429, 'anything', 'Too many sign-in attempts. Please wait 15 minutes and try again.'],
+      [503, 'secret', 'Sign-in is temporarily unavailable. Please try again.'],
+    ]) {
+      globalThis.fetch = async () => jsonResponse(status, { message });
+      await assert.rejects(guardedPasswordSignIn(client, 'person@example.test', 'wrong'), error => error.message === expected);
+    }
+    globalThis.fetch = async () => jsonResponse(200, { access_token: 'access', refresh_token: 'refresh' });
+    await assert.rejects(guardedPasswordSignIn(client, 'person@example.test', 'secret', () => { throw new Error('Your session changed.'); }), /session changed/);
+    assert.equal(installed, 0);
+  } finally { globalThis.fetch = oldFetch; }
 });
 
-test('same-browser PKCE exchange consumes the stored verifier, and replay or expiry fails', async () => {
-  const oldFetch = globalThis.fetch; const oldStorage = globalThis.localStorage;
-  const storage = mockStorage(); globalThis.localStorage = storage;
+test('recovery sends the current Auth email, with no profile lookup, password or browser-bound verifier', async () => {
+  const oldFetch = globalThis.fetch;
   const calls = [];
-  globalThis.fetch = async (url, options) => {
-    const body = JSON.parse(options.body); calls.push(body);
-    return { ok: true, async json() { return body.action === 'request' ? { message: 'Generic' } : { access_token: 'access', refresh_token: 'refresh' }; } };
-  };
-  const sessions = [];
-  const client = { auth: { async setSession(tokens) { sessions.push(tokens); return { error: null }; } } };
+  globalThis.fetch = async (url, options) => { calls.push([url, JSON.parse(options.body)]); return jsonResponse(200, { message: 'Generic' }); };
   try {
-    await requestPasswordSetup('rider@example.test', 'rider');
-    const request = calls[0];
-    await exchangePasswordSetupLink(client, 'rider', request.flow, 'auth-code');
-    assert.equal(calls[1].action, 'exchange'); assert.equal(calls[1].ticket, undefined);
-    assert.equal(createHash('sha256').update(calls[1].verifier).digest('base64url'), request.challenge);
-    assert.deepEqual(sessions, [{ access_token: 'access', refresh_token: 'refresh' }]);
-    await assert.rejects(exchangePasswordSetupLink(client, 'rider', request.flow, 'auth-code'), /could not be verified/);
-    await requestPasswordSetup('rider@example.test', 'rider');
-    const next = calls[2]; const key = 'deliveryboys-password-setup:' + next.flow;
-    storage.setItem(key, JSON.stringify({ ...JSON.parse(storage.getItem(key)), expires: 0 }));
-    await assert.rejects(exchangePasswordSetupLink(client, 'rider', next.flow, 'auth-code'), /could not be verified/);
-    assert.equal(sessions.length, 1);
-  } finally { globalThis.fetch = oldFetch; globalThis.localStorage = oldStorage; }
+    await requestPasswordSetup(' Changed@Example.test ', 'rider');
+    await requestPasswordSetup('support.deliveryboysgh@gmail.com', 'customer');
+    assert.deepEqual(calls, [
+      ['/api/password-setup', { action: 'request', email: 'changed@example.test', role: 'rider' }],
+      ['/api/password-setup', { action: 'request', email: 'support.deliveryboysgh@gmail.com', role: 'customer' }],
+    ]);
+    await assert.rejects(requestPasswordSetup('+233201234567', 'rider'), /valid email/);
+  } finally { globalThis.fetch = oldFetch; }
 });
 
-test('password setup checks the link identity, then saves and ends the temporary recovery session', async () => {
+test('email-link tokens are installed only into the supplied isolated recovery client', async () => {
   const calls = [];
-  const user = { id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes' };
-  const client = {
-    rpc: async (...args) => { calls.push(['rpc', ...args]); return { data: [{ auth_user_id: 'auth-1', email: user.email, profile_id: 'profile-1' }], error: null }; },
-    auth: {
-      async getUser() { calls.push(['getUser']); return { data: { user }, error: null }; },
-      async updateUser(data) { calls.push(['updateUser', data]); return { error: null }; },
-      async signOut(data) { calls.push(['signOut', data]); return { error: null }; },
-    },
-  };
-  await setPasswordFromEmailLink(client, 'rider', 'long-password', setupIdentity);
-  assert.deepEqual(calls, [
-    ['getUser'], ['rpc', 'password_setup_identity', { p_role: 'rider' }], ['getUser'],
-    ['updateUser', { password: 'long-password' }], ['signOut', { scope: 'local' }],
-  ]);
-});
-
-test('a failed update keeps the existing binding and a retry rechecks the same role and login', async () => {
-  const calls = [];
-  const user = { id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes' };
-  let failUpdate = true;
-  const client = {
-    rpc: async (name, args) => {
-      calls.push(['rpc', name, args]);
-      return { data: [{ auth_user_id: user.id, email: user.email, profile_id: 'profile-1' }], error: null };
-    },
-    auth: {
-      async getUser() { calls.push(['getUser']); return { data: { user }, error: null }; },
-      async updateUser(args) { calls.push(['updateUser', args]); return { error: failUpdate ? new Error('temporary') : null }; },
-      async signOut(args) { calls.push(['signOut', args]); return { error: null }; },
-    },
-  };
-  await assert.rejects(setPasswordFromEmailLink(client, 'rider', 'new-password', setupIdentity), /Request another recovery link/);
-  assert.deepEqual(calls.map(c => c[0] === 'rpc' ? c[1] : c[0]),
-    ['getUser','password_setup_identity','getUser','updateUser','signOut']);
-  failUpdate = false; calls.length = 0;
-  await setPasswordFromEmailLink(client, 'rider', 'new-password', setupIdentity);
-  assert.deepEqual(calls.map(c => c[0] === 'rpc' ? c[1] : c[0]),
-    ['getUser','password_setup_identity','getUser','updateUser','signOut']);
-  assert.deepEqual(calls.find(c => c[0] === 'rpc')[2], { p_role: 'rider' });
-  assert.equal(calls.some(c => c[1] === 'claim_legacy_profile' || c[1] === 'link_auth_user'), false);
-});
-
-test('an unverified, mismatched, denied or changed link session never updates a password', async () => {
-  const user = { id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes' };
-  let mode = 'denied'; let reads = 0; const calls = [];
-  const client = {
-    rpc: async () => mode === 'denied' ? { data: null, error: { code: '42501' } }
-      : { data: [{ auth_user_id: mode === 'mismatch' ? 'other' : user.id, email: user.email, profile_id: mode === 'profile' ? 'other-profile' : 'profile-1' }], error: null },
-    auth: {
-      async getUser() { reads++; return { data: { user: mode === 'changed' && reads > 1 ? { ...user, id: 'other' } : user }, error: null }; },
-      async updateUser() { calls.push('updated'); return { error: null }; },
-      async signOut() { calls.push('out'); return { error: null }; },
-    },
-  };
-  for (mode of ['denied', 'mismatch', 'profile', 'changed']) {
-    reads = 0;
-    await assert.rejects(setPasswordFromEmailLink(client, 'rider', 'long-password', setupIdentity), /could not be verified|sign-in changed/);
+  const client = { auth: { async setSession(tokens) { calls.push(tokens); return { error: null }; } } };
+  await openPasswordRecoveryLink(client, { type: 'recovery', accessToken: 'access', refreshToken: 'refresh' });
+  assert.deepEqual(calls, [{ access_token: 'access', refresh_token: 'refresh' }]);
+  for (const tokens of [null, { type: 'signup', accessToken: 'a', refreshToken: 'b' }, { type: 'recovery', accessToken: '', refreshToken: 'b' }]) {
+    await assert.rejects(openPasswordRecoveryLink(client, tokens), /could not be verified/);
   }
-  assert.deepEqual(calls, []);
+  assert.equal(calls.length, 1);
+});
+
+test('valid recovery updates Auth regardless of profile, login or email changes; it never invokes a profile RPC', async () => {
+  for (const recovered of [
+    { id: 'old-auth', email: 'new-address@example.test' },
+    { id: 'replacement-auth', email: 'address@example.test' },
+    { id: 'auth-without-profile', email: 'held@example.test' },
+  ]) {
+    const calls = [];
+    const client = {
+      rpc: async () => { throw new Error('Unexpected profile lookup or binding'); },
+      auth: {
+        async getUser() { calls.push(['getUser']); return { data: { user: recovered }, error: null }; },
+        async updateUser(value) { calls.push(['update', recovered.id, value]); return { error: null }; },
+        async signOut(options) { calls.push(['signOut', options]); return { error: null }; },
+      },
+    };
+    await setPasswordFromEmailLink(client, 'new-password');
+    assert.deepEqual(calls, [['getUser'], ['update', recovered.id, { password: 'new-password' }], ['signOut', { scope: 'local' }]]);
+  }
+});
+
+test('an interrupted recovery update closes its temporary session without claiming success', async () => {
+  const calls = [];
+  const client = { auth: {
+    async getUser() { return { data: { user: { id: 'auth' } }, error: null }; },
+    async updateUser() { throw new Error('private network error'); },
+    async signOut(options) { calls.push(options); return { error: null }; },
+  } };
+  await assert.rejects(setPasswordFromEmailLink(client, 'new-password'), /Could not confirm/);
+  assert.deepEqual(calls, [{ scope: 'local' }]);
+});
+
+test('invalid recovery sessions never update; failed updates close the temporary session', async () => {
+  const calls = [];
+  let valid = false;
+  const client = { auth: {
+    async getUser() { return { data: { user: valid ? { id: 'auth' } : null }, error: null }; },
+    async updateUser() { calls.push('update'); return { error: new Error('Auth rejected') }; },
+    async signOut() { calls.push('signOut'); return { error: null }; },
+  } };
+  await assert.rejects(setPasswordFromEmailLink(client, 'new-password'), /could not be verified/);
+  assert.deepEqual(calls, ['signOut']);
+  valid = true;
+  await assert.rejects(setPasswordFromEmailLink(client, 'new-password'), /Request another recovery link/);
+  assert.deepEqual(calls, ['signOut', 'update', 'signOut']);
 });

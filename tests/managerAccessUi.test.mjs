@@ -17,18 +17,26 @@ globalThis.document = { visibilityState: 'visible', addEventListener: (_, fn) =>
 const support = 'support.deliveryboysgh@gmail.com';
 const manager = { id: 'manager-row', role: 'manager', name: 'Owner', email: support, verified: true, createdAt: 1 };
 const supportAuth = () => ({ id: 'support-auth', email: support, email_confirmed_at: '2026-01-01', app_metadata: { provider: 'google' } });
-let session, calls, allowIdentity, wrongPassword, deferredRpc;
+let session, calls, allowIdentity, wrongPassword, googleOnly, deferredRpc;
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, '/api/password-signin');
+  const credentials = JSON.parse(options.body);
+  calls.push(['password', credentials]);
+  if (wrongPassword) return { ok: false, status: 401, async json() { return { message: googleOnly
+    ? 'This account uses Google. Sign in with Google.'
+    : 'Email or password sign-in failed. Check your credentials and try again.' }; } };
+  return { ok: true, status: 200, async json() { return { access_token: 'manager-access', refresh_token: 'manager-refresh' }; } };
+};
 const listeners = new Set();
 const emit = event => { for (const listener of listeners) listener(event, session); };
 const supabase = {
   auth: {
     async getUser() { calls.push(['getUser']); return { data: { user: session }, error: null }; },
     async signOut() { calls.push(['signOut']); session = null; emit('SIGNED_OUT'); return { error: null }; },
-    async signInWithPassword(credentials) {
-      calls.push(['password', credentials]);
-      if (wrongPassword) return { error: { message: 'invalid credentials' } };
+    async setSession(tokens) {
+      assert.deepEqual(tokens, { access_token: 'manager-access', refresh_token: 'manager-refresh' });
       session = supportAuth(); emit('SIGNED_IN');
-      return { data: { user: session }, error: null };
+      return { data: { user: session, session: { access_token: tokens.access_token } }, error: null };
     },
     async signInWithOAuth(options) { calls.push(['oauth', options]); return { error: null }; },
     onAuthStateChange(listener) { listeners.add(listener); return { data: { subscription: { unsubscribe: () => listeners.delete(listener) } } }; },
@@ -80,7 +88,7 @@ const { App, useAuthStore } = module.exports;
 
 beforeEach(() => {
   local.clear(); tab.clear(); listeners.clear(); visibilityListeners.clear();
-  session = null; calls = []; allowIdentity = true; wrongPassword = false; deferredRpc = null;
+  session = null; calls = []; allowIdentity = true; wrongPassword = false; googleOnly = false; deferredRpc = null;
   globalThis.__managerAccessUi.dashboardRenders = 0;
   useAuthStore.setState({ user: null, allUsers: [], usersLoaded: true, otpPending: null });
 });
@@ -139,6 +147,18 @@ test('a failed password or rejected server identity leaves no manager session', 
     assert.match(text(second), /Manager access could not be confirmed/);
     assert.equal(session, null); assert.equal(useAuthStore.getState().user, null);
   } finally { await dispose(second); }
+});
+
+test('a Google-only support account receives the exact message after a failed password attempt', async () => {
+  wrongPassword = true; googleOnly = true;
+  const renderer = await mount('/manager/login');
+  try {
+    await change(renderer.root.findByProps({ 'aria-label': 'Password' }), 'wrong-password');
+    await submit(renderer);
+    assert.equal(renderer.root.findByProps({ role: 'alert' }).children.join(''), 'This account uses Google. Sign in with Google.');
+    assert.equal(useAuthStore.getState().user, null);
+    assert.deepEqual(calls.find(c => c[0] === 'password'), ['password', { email: support, password: 'wrong-password' }]);
+  } finally { await dispose(renderer); }
 });
 
 test('a cached manager role does not open the dashboard without a matching verified Auth session and RPC', async () => {

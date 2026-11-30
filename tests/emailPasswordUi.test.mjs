@@ -13,13 +13,11 @@ globalThis.localStorage = { getItem: k => local.get(k) ?? null, setItem: (k, v) 
 const location = { origin: 'https://example.test', pathname: '/', search: '', hash: '' };
 function setLocation(path) { const url = new URL(path, location.origin); Object.assign(location, { pathname: url.pathname, search: url.search, hash: url.hash }); }
 globalThis.window = { location, history: { state: null, replaceState(_state, _title, path) { setLocation(path); } } };
-let session, recoverySession, recoveryProfileId, failRecoveryUpdate, calls, setupAction;
+let session, recoverySession, recoveryEmail, failRecoveryUpdate, calls, loginError;
 globalThis.fetch = async (url, options) => {
   const body = JSON.parse(options.body);
   calls.push(['fetch', url, body]);
-  return { ok: true, async json() { return body.action === 'request'
-    ? { message: 'If an eligible profile exists, check your inbox.' }
-    : { access_token: 'temporary-access', refresh_token: 'temporary-refresh' }; } };
+  return { ok: true, async json() { return { message: 'If an account exists for that email, check your inbox.' }; } };
 };
 const user = (method, overrides = {}) => ({ id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes', method, user_metadata: { full_name: 'A Rider', contact_phone: '+233123', vehicle_type: 'car', vehicle_plate: 'GH-1' }, ...overrides });
 const supabase = {
@@ -38,22 +36,18 @@ const supabase = {
 };
 const recoveryClient = {
   auth: {
-    async setSession(tokens) { calls.push(['setSession', tokens]); recoverySession = user('recovery'); return { error: null }; },
+    async setSession(tokens) { calls.push(['setSession', tokens]); recoverySession = user('recovery', { email: recoveryEmail }); return { error: null }; },
     async getUser() { calls.push(['recoveryGetUser']); return { data: { user: recoverySession }, error: null }; },
     async updateUser(args) { calls.push(['updateUser', args]); calls.push(['updateTarget', recoverySession?.id]); return { data: { user: recoverySession }, error: failRecoveryUpdate ? new Error('temporary failure') : null }; },
     async signOut() { calls.push(['recoverySignOut']); recoverySession = null; return { error: null }; },
+    async dispose() {},
   },
-  async rpc(name, params) {
-    calls.push(['rpc', name, params]);
-    if (name === 'password_setup_identity') return { data: recoverySession?.method === 'recovery' && setupAction !== 'denied'
-      ? [{ auth_user_id: recoverySession.id, email: recoverySession.email, profile_id: recoveryProfileId }] : [], error: null };
-    throw new Error(`Unexpected recovery RPC ${name}`);
-  },
+  async rpc(name) { throw new Error(`Unexpected recovery RPC ${name}`); },
 };
 const state = {
   user: null,
   clearAppSession() { calls.push(['clearApp']); state.user = null; },
-  async loginWithPassword(email, password, role) { calls.push(['login', email, password, role]); session = user('password', { email }); return false; },
+  async loginWithPassword(email, password, role) { calls.push(['login', email, password, role]); if (loginError) throw new Error(loginError); session = user('password', { email }); return false; },
   async openVerifiedProfile() { throw new Error('Unexpected Google profile'); },
   async completeEmailCustomer(data) { calls.push(['completeCustomer', data]); },
   async completeEmailRider(data) { calls.push(['completeRider', data]); },
@@ -84,7 +78,7 @@ const bundle = await build({
     builder.onLoad({ filter: /.*/, namespace: 'email-ui' }, args => ({ contents:
       args.path.endsWith('authStore') ? 'export const useAuthStore = globalThis.__emailUi.useAuthStore;'
         : args.path.endsWith('themeStore') ? 'export const useThemeStore = globalThis.__emailUi.useThemeStore;'
-        : args.path.endsWith('supabase') ? 'export default globalThis.__emailUi.supabase; export const createPasswordRecoveryClient = () => globalThis.__emailUi.recoveryClient;'
+        : args.path.endsWith('supabase') ? `export default globalThis.__emailUi.supabase; export const createPasswordRecoveryClient = () => ({ client: globalThis.__emailUi.recoveryClient, async close(pending) { await Promise.allSettled(pending.filter(Boolean)); await globalThis.__emailUi.recoveryClient.auth.signOut({scope:'local'}); await globalThis.__emailUi.recoveryClient.auth.dispose(); } });`
         : `const React = require('react'); export const motion = new Proxy({}, { get: (_, tag) => ({children, initial, animate, exit, transition, ...props}) => React.createElement(tag, props, children) });`,
       loader: 'js', resolveDir: process.cwd(),
     }));
@@ -94,9 +88,9 @@ const module = { exports: {} };
 new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
 const { App } = module.exports;
 
-beforeEach(() => { storage.clear(); local.clear(); calls = []; session = null; recoverySession = null; recoveryProfileId = 'profile-1'; failRecoveryUpdate = false; setupAction = 'recovery'; state.user = null; setLocation('/'); });
+beforeEach(() => { storage.clear(); local.clear(); calls = []; session = null; recoverySession = null; recoveryEmail = 'rider@example.test'; failRecoveryUpdate = false; loginError = ''; state.user = null; setLocation('/'); });
 async function mount(path) { setLocation(path); let r; await act(async () => { r = TestRenderer.create(React.createElement(React.StrictMode, null, React.createElement(App, { path }))); }); return r; }
-async function dispose(r) { await act(async () => r.unmount()); }
+async function dispose(r) { await act(async () => r.unmount()); await new Promise(resolve => setTimeout(resolve, 5)); }
 const text = r => JSON.stringify(r.toJSON());
 async function change(node, value) { await act(async () => node.props.onChange({ target: { name: node.props.name, value } })); }
 async function check(node) { await act(async () => node.props.onChange({ target: { checked: true } })); }
@@ -171,84 +165,94 @@ test('confirmation, recovery, Google or absent sessions cannot use the password-
   }
 });
 
-test('linked recovery sends a generic request, verifies the link, and never binds a profile or opens an app session', async () => {
-  let r = await mount('/auth/password?role=rider');
-  let request;
+test('failed Google-only password sign-in shows the exact accepted message', async () => {
+  loginError = 'This account uses Google. Sign in with Google.';
+  const r = await mount('/auth/login?role=customer');
   try {
-    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'rider@example.test');
+    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'google@example.test');
+    await change(r.root.findByProps({ 'aria-label': 'Password' }), 'wrong-password');
     await submit(r);
-    request = calls.find(c => c[0] === 'fetch')[2];
-    assert.equal(request.email, 'rider@example.test'); assert.equal(request.password, undefined); assert.equal(request.phone, undefined);
-    assert.ok(!calls.some(c => c[0] === 'rpc' && ['password_setup_action', 'prepare_password_recovery'].includes(c[1])));
-    assert.match(text(r), /check your inbox/);
+    assert.equal(r.root.findByProps({ role: 'alert' }).children.join(''), 'This account uses Google. Sign in with Google.');
+    assert.deepEqual(calls.find(c => c[0] === 'login'), ['login', 'google@example.test', 'wrong-password', 'customer']);
   } finally { await dispose(r); }
-  const callback = `/auth/set-password?role=rider&flow=${request.flow}&code=auth-code`;
-  r = await mount(callback);
+});
+
+const recoveryCallback = role => `/auth/set-password?role=${role}#type=recovery&access_token=temporary-access&refresh_token=temporary-refresh`;
+
+test('manager recovery returns to the manager login without restricting the Auth email request', async () => {
+  const r = await mount('/auth/password?role=customer&from=manager');
+  try {
+    assert.equal(r.root.findByProps({ href: '/manager/login' }).children.join(''), 'Back to sign in');
+    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'support.deliveryboysgh@gmail.com');
+    await submit(r);
+    assert.deepEqual(calls.find(c => c[0] === 'fetch')[2], { action: 'request', email: 'support.deliveryboysgh@gmail.com', role: 'customer' });
+  } finally { await dispose(r); }
+  recoveryEmail = 'support.deliveryboysgh@gmail.com';
+  const callback = await mount(recoveryCallback('customer'));
+  try { assert.equal(callback.root.findByProps({ href: '/manager/login' }).children.join(''), 'Go to sign in'); }
+  finally { await dispose(callback); }
+});
+
+test('changed-email recovery works across browsers without replacing the app session or binding a profile', async () => {
+  state.user = { id: 'other-profile', role: 'customer' };
+  session = user('password', { id: 'different-auth', email: 'different@example.test' });
+  let r = await mount('/auth/password?role=rider');
+  try {
+    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'changed@example.test');
+    await submit(r);
+    const request = calls.find(c => c[0] === 'fetch')[2];
+    assert.deepEqual(request, { action: 'request', email: 'changed@example.test', role: 'rider' });
+    assert.match(text(r), /check your inbox/);
+    assert.equal(session.id, 'different-auth'); assert.equal(state.user.id, 'other-profile');
+  } finally { await dispose(r); }
+  // No verifier or state from the initiating browser is needed.
+  storage.clear(); local.clear(); recoveryEmail = 'changed@example.test';
+  r = await mount(recoveryCallback('rider'));
   try {
     assert.match(text(r), /Setting a password for/);
+    assert.match(text(r), /changed@example.test/);
     assert.equal(location.hash, ''); assert.equal(location.search, '?role=rider');
     await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
     await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
-    // Another tab can change the ordinary app session without changing this
-    // isolated recovery client's target.
-    session = user('password', { id: 'different-auth', email: 'different@example.test' });
+    // Even if the ordinary app session changes, only the isolated recovery
+    // account receives this password.
+    session = user('password', { id: 'newer-auth', email: 'newer@example.test' });
     await submit(r);
     assert.deepEqual(calls.find(c => c[0] === 'updateUser'), ['updateUser', { password: 'new-password' }]);
     assert.deepEqual(calls.find(c => c[0] === 'updateTarget'), ['updateTarget', 'auth-1']);
-    assert.equal(calls.some(c => c[0] === 'rpc' && ['claim_legacy_profile','link_auth_user'].includes(c[1])), false);
+    assert.equal(calls.some(c => c[0] === 'rpc' && ['password_setup_identity', 'claim_legacy_profile', 'link_auth_user'].includes(c[1])), false);
     assert.match(text(r), /Your password is saved/); assert.equal(recoverySession, null);
-    assert.equal(session.id, 'different-auth'); assert.equal(state.user, null);
+    assert.equal(session.id, 'newer-auth'); assert.equal(state.user.id, 'other-profile');
   } finally { await dispose(r); }
-  r = await mount(callback); // same browser verifier was consumed
-  try { assert.match(text(r), /could not be verified/); assert.equal(r.root.findAllByProps({ 'aria-label': 'New password' }).length, 0); }
-  finally { await dispose(r); }
 });
 
-test('setup request shows the same message for an eligible, missing, or review account', async () => {
-  const outputs = [];
-  for (const outcome of ['recovery', 'unavailable', 'review']) {
-    setupAction = outcome;
-    const r = await mount('/auth/password?role=rider');
+test('missing or non-recovery link fragments never show a password form', async () => {
+  for (const path of ['/auth/set-password?role=rider', '/auth/set-password?role=rider#type=signup&access_token=x&refresh_token=y']) {
+    const r = await mount(path);
     try {
-      await change(r.root.findByProps({ 'aria-label': 'Email address' }), `${outcome}@example.test`);
-      await submit(r);
-      outputs.push(r.root.findByProps({ role: 'status' }).children.join(''));
+      assert.match(text(r), /could not be verified/);
+      assert.equal(r.root.findAllByProps({ 'aria-label': 'New password' }).length, 0);
+      assert.equal(calls.some(c => c[0] === 'updateUser'), false);
     } finally { await dispose(r); }
   }
-  assert.equal(new Set(outputs).size, 1);
 });
 
-
-test('a held profile cannot use a recovery session to show a password form or bind an account', async () => {
-  setupAction = 'denied';
-  let r = await mount('/auth/password?role=rider');
-  let request;
+test('a valid Auth recovery is not blocked by a held or changed application profile', async () => {
+  recoveryEmail = 'held@example.test';
+  const r = await mount(recoveryCallback('rider'));
   try {
-    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'held@example.test');
+    assert.match(text(r), /Setting a password for/);
+    await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
+    await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
+    recoverySession.email = 'changed-again@example.test';
     await submit(r);
-    request = calls.find(c => c[0] === 'fetch')[2];
-  } finally { await dispose(r); }
-  r = await mount(`/auth/set-password?role=rider&flow=${request.flow}&code=auth-code`);
-  try {
-    assert.match(text(r), /Account needs review/);
-    assert.equal(r.root.findAllByProps({ 'aria-label': 'New password' }).length, 0);
-    assert.equal(calls.some(c => c[0] === 'updateUser' || (c[0] === 'rpc' && ['claim_legacy_profile','link_auth_user'].includes(c[1]))), false);
-    assert.equal(recoverySession, null);
+    assert.match(text(r), /Your password is saved/);
+    assert.equal(calls.some(c => c[0] === 'rpc'), false);
   } finally { await dispose(r); }
 });
 
-
-test('a failed password update offers another link and the same login can retry', async () => {
-  async function requestLink() {
-    const r = await mount('/auth/password?role=rider');
-    try {
-      await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'rider@example.test');
-      await submit(r);
-      return calls.filter(c => c[0] === 'fetch' && c[2].action === 'request').at(-1)[2];
-    } finally { await dispose(r); }
-  }
-  const first = await requestLink();
-  let r = await mount(`/auth/set-password?role=rider&flow=${first.flow}&code=first-code`);
+test('a failed recovery update offers a new link and a later link can succeed', async () => {
+  let r = await mount(recoveryCallback('rider'));
   try {
     await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
     await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
@@ -256,38 +260,15 @@ test('a failed password update offers another link and the same login can retry'
     await submit(r);
     assert.match(text(r), /Could not set your password/);
     assert.match(text(r), /Request another link/);
-    assert.ok(r.root.findAllByType('a').some(a => a.props.href === '/auth/password?role=rider'));
     assert.equal(recoverySession, null);
   } finally { await dispose(r); }
-  const retry = await requestLink();
-  assert.notEqual(retry.flow, first.flow);
   failRecoveryUpdate = false;
-  r = await mount(`/auth/set-password?role=rider&flow=${retry.flow}&code=second-code`);
+  r = await mount(recoveryCallback('rider'));
   try {
     await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
     await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
     await submit(r);
     assert.match(text(r), /Your password is saved/);
     assert.deepEqual(calls.filter(c => c[0] === 'updateTarget'), [['updateTarget', 'auth-1'], ['updateTarget', 'auth-1']]);
-    assert.equal(calls.some(c => c[0] === 'rpc' && ['claim_legacy_profile','link_auth_user'].includes(c[1])), false);
-  } finally { await dispose(r); }
-});
-
-test('a changed profile binding after the recovery link was checked is rejected before updating the password', async () => {
-  let r = await mount('/auth/password?role=rider');
-  let request;
-  try {
-    await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'rider@example.test');
-    await submit(r);
-    request = calls.find(c => c[0] === 'fetch')[2];
-  } finally { await dispose(r); }
-  r = await mount(`/auth/set-password?role=rider&flow=${request.flow}&code=auth-code`);
-  try {
-    await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
-    await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
-    recoveryProfileId = 'different-profile';
-    await submit(r);
-    assert.match(text(r), /could not be verified/);
-    assert.equal(calls.some(c => c[0] === 'updateUser'), false);
   } finally { await dispose(r); }
 });
