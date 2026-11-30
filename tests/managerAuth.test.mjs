@@ -45,6 +45,9 @@ test('unavailable, absent, ambiguous or mismatched manager identities fail close
     setResult(result);
     await assert.rejects(resolveManagerIdentity(client), /verification is unavailable|access could not be confirmed/);
   }
+  const { client, setResult } = clientFor();
+  setResult({ data: [], error: null });
+  await assert.rejects(resolveManagerIdentity(client), /Account needs review/);
 });
 
 test('a session change during manager verification never opens the earlier identity', async () => {

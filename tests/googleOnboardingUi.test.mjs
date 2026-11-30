@@ -155,7 +155,7 @@ test('support manager email with no customer row never reaches a customer form o
   profiles = [{ id: 'manager', role: 'manager', name: 'Owner', email: session.email, onboarding_completed: true }];
   const renderer = await mount('/auth/login?role=customer');
   try {
-    assert.match(text(renderer), /cannot be used for this role/); assert.equal(session, null); assert.equal(state.user, null);
+    assert.match(text(renderer), /Account needs review/); assert.equal(session, null); assert.equal(state.user, null);
     assert.deepEqual(profiles.map(p => p.role), ['manager']); assert.ok(calls.includes('signOut'));
   } finally { await dispose(renderer); }
 });

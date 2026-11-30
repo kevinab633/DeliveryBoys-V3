@@ -43,8 +43,10 @@ async function setup({ applyMigration = true } = {}) {
     create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid$$;
     create function auth.jwt() returns jsonb language sql stable as $$select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb$$;
     grant usage on schema auth to anon, authenticated, service_role;
-    create table auth.users(id uuid primary key, email text, phone text, email_confirmed_at timestamptz, raw_user_meta_data jsonb default '{}');
-    create table auth.identities(user_id uuid, provider text);
+    create table auth.users(id uuid primary key, email text, phone text, email_confirmed_at timestamptz,
+      raw_user_meta_data jsonb default '{}', raw_app_meta_data jsonb default '{}', encrypted_password text);
+    create table auth.identities(user_id uuid, provider text, identity_data jsonb default '{}');
+    create table auth.sessions(id uuid primary key, user_id uuid not null, created_at timestamptz not null default clock_timestamp());
     create table public.users(id text primary key, role text not null, name text not null, email text, phone text,
       created_at timestamptz not null default now(), updated_at timestamptz not null default now(), verified boolean not null default true,
       status text, availability text, vehicle_type text, vehicle_plate text, total_deliveries integer default 0, rating numeric default 0,
@@ -73,6 +75,10 @@ async function setup({ applyMigration = true } = {}) {
   `);
   await db.exec(step1);
   await db.exec(ownerLink);
+  // These fixtures model already-linked users, not the legacy claim path.
+  await db.exec(`update public.users set auth_user_id = case id
+    when 'pending' then '${ids.pending}'::uuid when 'approved' then '${ids.approved}'::uuid
+    when 'other' then '${ids.other}'::uuid end where id in ('pending','approved','other')`);
   await db.exec(step2Role);
   // Model the observed step-2 grant before replacement.
   await db.exec('revoke all on function public.submit_step2_rider_application(text,text) from public, anon; grant execute on function public.submit_step2_rider_application(text,text) to authenticated');
@@ -118,13 +124,15 @@ test('one idempotent migration guards role, approval, inserts and unapproved ava
 });
 
 test('the preserved step-2 function alone can change its linked customer into a pending, offline rider', async () => {
-  const db = await setup();
+  const db = await setup({ applyMigration: false });
   try {
     const customerAuthId = '77777777-7777-4777-8777-777777777777';
     await db.exec(`insert into auth.users(id,email,email_confirmed_at) values ('${customerAuthId}','customer@example.test',now());
       insert into auth.identities(user_id,provider) values ('${customerAuthId}','google');
-      update public.users set auth_user_id='${customerAuthId}' where id='customer';
-      create function public.fake_step2_transition() returns void language sql security definer as $$
+      update public.users set auth_user_id='${customerAuthId}' where id='customer';`);
+    await db.exec(migration);
+    await db.exec(migration);
+    await db.exec(`create function public.fake_step2_transition() returns void language sql security definer as $$
         update public.users set role='rider',status='pending',availability='offline' where auth_user_id=auth.uid();
       $$; grant execute on function public.fake_step2_transition() to authenticated;`);
     await as(db, 'authenticated', customerAuthId, jwt('customer@example.test'));
@@ -158,7 +166,7 @@ test('the preserved step-2 function alone can change its linked customer into a 
     await as(db, 'authenticated', customerAuthId, jwt('customer@example.test'));
     await assert.rejects(db.query("select public.submit_step2_rider_application('car','ABC')"), /cannot submit/);
     assert.equal((await db.query("select status from public.users where id='customer'")).rows[0].status, 'approved');
-    await as(db, 'authenticated', ids.approved, jwt('approved@example.test'));
+    await as(db, 'authenticated', ids.signup, jwt('signup@example.test'));
     // An unlinked account cannot apply on someone else's behalf.
     await assert.rejects(db.query("select public.submit_step2_rider_application('car','ABC')"), /Linked profile/);
     await db.exec('reset role');
@@ -183,16 +191,22 @@ test('documented rollback quarantines retained private evidence and can be safel
     assert.match(restored.definition, /update public\.users u set role='rider', status='pending', vehicle_type=/);
     assert.equal(restored.auth_grant, true); assert.equal(restored.anon_grant, false);
     for (const signature of ['public.resolve_delivery_identity(text)', 'public.password_registration_identity()', 'public.password_setup_action(text,text)',
-      'public.password_setup_identity(text)', 'public.signup_confirmation_identity()',
-      'deliveryboys_rider_guard.has_delivery_session()']) {
+      'public.password_setup_identity(text)', 'public.signup_confirmation_identity()']) {
       assert.equal((await db.query('select to_regprocedure($1) as procedure', [signature])).rows[0].procedure, null);
     }
+    assert.notEqual((await db.query("select to_regprocedure('deliveryboys_rider_guard.has_delivery_session()') as procedure")).rows[0].procedure, null);
+    assert.equal((await db.query("select count(*)::int n from pg_trigger where tgname in ('deliveryboys_pr8_held_profile','deliveryboys_pr8_held_binding') and not tgisinternal")).rows[0].n, 2);
     assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.profile_bindings')).rows[0].n, 1);
     assert.equal((await db.query('select count(*)::int n from deliveryboys_rider_guard.verification_submissions')).rows[0].n, 1);
     assert.equal((await db.query("select public from storage.buckets where id='rider-verification'")).rows[0].public, false);
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
+    assert.equal((await db.query('select public.my_user_id() id')).rows[0].id, 'pending');
+    assert.deepEqual((await db.query('select * from public.link_auth_user()')).rows[0], { result: 'linked', user_id: 'pending' });
     assert.equal((await db.query("select count(*)::int n from storage.objects where bucket_id='rider-verification'")).rows[0].n, 0);
     await assert.rejects(db.query("select * from public.rider_verification_documents('pending')"), /does not exist/);
+    await as(db, 'authenticated', ids.manager, linkJwt('support.deliveryboysgh@gmail.com', 'recovery'));
+    assert.equal((await db.query('select public.is_manager() allowed')).rows[0].allowed, false);
+    await assert.rejects(db.query("select public.save_signup_name('No link session')"), /Verified sign-in required/);
     await as(db, 'anon');
     assert.equal((await db.query("select public.rider_public_profile_photo('pending') as photo")).rows[0].photo, profilePhoto);
     assert.equal((await db.query("update storage.buckets set public=true where id='rider-verification' returning id")).rows.length, 0);
@@ -260,16 +274,17 @@ test('verified Google creates one incomplete customer or pending rider before on
     await assert.rejects(db.query('select * from public.begin_google_customer_onboarding()'), /Verified Google sign-in/);
     await as(db, 'authenticated', ids.manager, jwt('support.deliveryboysgh@gmail.com'));
     await db.query("insert into public.users(id,role,name,email) values ('manager','manager','Owner','support.deliveryboysgh@gmail.com')");
-    await assert.rejects(db.query('select * from public.begin_google_customer_onboarding()'), /Manager email/);
-    await assert.rejects(db.query('select * from public.begin_google_rider_onboarding()'), /Manager email/);
+    await assert.rejects(db.query('select * from public.begin_google_customer_onboarding()'), /Account needs review/);
+    await assert.rejects(db.query('select * from public.begin_google_rider_onboarding()'), /Account needs review/);
     assert.equal((await db.query("select count(*)::int n from public.users where lower(email)='support.deliveryboysgh@gmail.com' and role='customer'")).rows[0].n, 0);
-    // An already-existing customer is allowed; the new flow still creates none.
+    // Even a stray old customer row cannot use the manager-only address.
     await db.query("insert into public.users(id,role,name,email) values ('support-customer','customer','Owner customer','support.deliveryboysgh@gmail.com')");
-    assert.deepEqual((await db.query('select * from public.begin_google_customer_onboarding()')).rows[0], { profile_id: 'support-customer', needs_onboarding: false });
+    await assert.rejects(db.query('select * from public.begin_google_customer_onboarding()'), /Account needs review/);
     await db.query("insert into public.users(id,role,name,email,status,availability,created_at) values ('pending-duplicate','rider','Duplicate','pending@example.test','pending','offline','2021-01-01')");
 
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
     await assert.rejects(db.query('select * from public.begin_google_rider_onboarding()'), /needs review/);
+    await assert.rejects(db.query('select * from public.link_auth_user()'), /Account needs review/);
     await db.exec("reset role; delete from public.users where id='pending-duplicate'");
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
     assert.deepEqual((await db.query('select * from public.begin_google_rider_onboarding()')).rows[0], { profile_id: 'pending', needs_onboarding: false });
@@ -392,8 +407,8 @@ test('private bucket is isolated even against a wildcard policy, and verified ow
     await assert.rejects(db.query("update public.users set selfie_url='public-secret' where id='pending'"), /stored privately/);
 
     await as(db, 'authenticated', ids.pending, jwt('pending@example.test'));
-    // An unlinked legacy rider must first complete the server Google begin flow.
-    await assert.rejects(db.query("select public.prepare_rider_verification('pending')"), /Verified rider/);
+    // This fixture was already linked before the migration; unrelated legacy
+    // profiles cannot acquire a binding through the Google begin flow.
     assert.deepEqual((await db.query('select * from public.begin_google_rider_onboarding()')).rows[0], { profile_id: 'pending', needs_onboarding: false });
     assert.equal((await db.query("select public.prepare_rider_verification('pending') as auth_id")).rows[0].auth_id, ids.pending);
     await assert.rejects(db.query("select public.prepare_rider_verification('other')"), /Verified rider/);
@@ -563,7 +578,11 @@ test('the step-1 manager compatibility RPC still requires a link and accepts the
     await as(db, 'authenticated', ids.manager, jwt('support.deliveryboysgh@gmail.com'));
     await db.query("insert into public.users(id,role,name,email) values('manager','manager','Manager','support.deliveryboysgh@gmail.com')");
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []); // never auto-links
-    assert.equal((await db.query('select * from public.link_auth_user()')).rows[0].result, 'linked');
+    await assert.rejects(db.query('select * from public.link_auth_user()'), /Account needs review/);
+    assert.equal((await db.query("select auth_user_id from public.users where id='manager'")).rows[0].auth_user_id, null);
+    // Model an already-existing manager link; do not create one through the RPC.
+    await db.exec(`reset role; update public.users set auth_user_id='${ids.manager}' where id='manager'`);
+    await as(db, 'authenticated', ids.manager, jwt('support.deliveryboysgh@gmail.com'));
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, [{ app_user_id: 'manager', app_role: 'manager' }]);
     await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', app_metadata: { provider: 'email' }, amr: [{ method: 'password' }] }));
     assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, [{ app_user_id: 'manager', app_role: 'manager' }]);
@@ -575,7 +594,11 @@ test('the step-1 manager compatibility RPC still requires a link and accepts the
 });
 
 test('support manager Google and password sessions can approve and reject, while other identities and methods fail closed', async () => {
-  const db = await setup();
+  const db = await setup({ applyMigration: false });
+  await db.exec(`insert into public.users(id,role,name,email,auth_user_id)
+    values ('support-manager','manager','Owner','support.deliveryboysgh@gmail.com','${ids.manager}');`);
+  await db.exec(migration);
+  await db.exec(migration);
   const support = 'support.deliveryboysgh@gmail.com';
   const password = JSON.stringify({ email: support, app_metadata: { provider: 'email' }, amr: [{ method: 'password' }] });
   // A primary email provider is not the provider of this OAuth session.
@@ -588,10 +611,8 @@ test('support manager Google and password sessions can approve and reject, while
     await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
 
     await as(db, 'authenticated', ids.manager, google);
-    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // no auto-creation
-    await db.query("insert into public.users(id,role,name,email) values ('support-manager','manager','Owner','support.deliveryboysgh@gmail.com')");
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows,
-      [{ app_user_id: 'support-manager', auth_user_id: ids.manager }]); // an existing unlinked manager is usable
+      [{ app_user_id: 'support-manager', auth_user_id: ids.manager }]); // previously linked to this Auth user
     await db.query("update public.users set status='approved' where id='pending'");
     assert.equal((await db.query("select status from public.users where id='pending'")).rows[0].status, 'approved');
     await db.query("update public.users set status='rejected',availability='offline' where id='pending'");
@@ -599,7 +620,7 @@ test('support manager Google and password sessions can approve and reject, while
       { status: 'rejected', availability: 'offline' });
 
     await as(db, 'authenticated', ids.manager, password);
-    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, false); // old helper remains unchanged
+    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, true); // verified support password
     assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, true);
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows,
       [{ app_user_id: 'support-manager', auth_user_id: ids.manager }]);
@@ -612,10 +633,9 @@ test('support manager Google and password sessions can approve and reject, while
     await as(db, 'authenticated', ids.manager, otp);
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
     await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
-    // Even claims that would fool the legacy is_manager() cannot replace the
-    // Auth user's verified email in the new rider guard.
+    // A forged session email cannot replace the Auth user's verified email.
     await as(db, 'authenticated', ids.other, jwt(support));
-    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, true);
+    assert.equal((await db.query('select public.is_manager() as allowed')).rows[0].allowed, false);
     assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, false);
     await assert.rejects(db.query("update public.users set status='approved' where id='pending'"), /manager/);
     await db.exec(`reset role; update auth.users set email='${support}' where id='${ids.unconfirmed}'`);
@@ -638,69 +658,207 @@ test('support manager Google and password sessions can approve and reject, while
     assert.equal((await db.query('select public.deliveryboys_is_verified_manager() as allowed')).rows[0].allowed, true);
     await db.query("insert into public.users(id,role,name,email) values ('duplicate-manager','manager','Duplicate','support.deliveryboysgh@gmail.com')");
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // never pick a duplicate
-    await db.exec(`reset role; delete from public.users where id='duplicate-manager'; update public.users set auth_user_id='${ids.other}' where id='support-manager'`);
+    await db.exec(`reset role; delete from public.users where id='duplicate-manager'; update public.users set auth_user_id='${ids.signup}' where id='support-manager'`);
     await as(db, 'authenticated', ids.manager, google);
     assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []); // another Auth link is not overwritten
-    assert.equal((await db.query("select auth_user_id from public.users where id='support-manager'")).rows[0].auth_user_id, ids.other);
+    assert.equal((await db.query("select auth_user_id from public.users where id='support-manager'")).rows[0].auth_user_id, ids.signup);
   } finally { await db.close(); }
 });
 
-test('password activation uses signup for legacy email profiles and recovery for existing Auth users, never phone-only profiles', async () => {
-  const db = await setup();
-  const legacyAuth = '88888888-8888-4888-8888-888888888888';
+test('known historical identity-link tables, RPCs and link overloads abort the whole migration', async () => {
+  const alternatives = [
+    'create schema if not exists deliveryboys_private; create table deliveryboys_private.account_identity_links (app_user_id text)',
+    'create function public.register_google_profile(text,text) returns void language plpgsql as $$ begin return; end $$',
+    'create function public.my_deliveryboys_identities() returns void language plpgsql as $$ begin return; end $$',
+    'create function public.review_rider_application(uuid,boolean) returns void language plpgsql as $$ begin return; end $$',
+    'create function public.link_auth_user(text) returns void language plpgsql as $$ begin return; end $$',
+  ];
+  for (const alternative of alternatives) {
+    const db = await setup({ applyMigration: false });
+    try {
+      await db.exec(alternative);
+      await assert.rejects(db.exec(migration), /Incompatible historical identity binding path/);
+      await db.exec('rollback');
+      assert.equal((await db.query("select to_regnamespace('deliveryboys_rider_guard') schema")).rows[0].schema, null);
+      assert.equal((await db.query("select auth_user_id from public.users where id='legacy'")).rows[0].auth_user_id, null);
+    } finally { await db.close(); }
+  }
+});
+
+test('unlinked manager and other legacy profiles are held without creating or attaching a login', async () => {
+  const db = await setup({ applyMigration: false });
   try {
-    await as(db, 'authenticated', ids.manager, jwt('support.deliveryboysgh@gmail.com'));
-    await db.exec(`insert into public.users(id,role,name,email,phone,status,availability)
-      values ('email-legacy','rider','Legacy','legacy@example.test','+2331','approved','online'),
-             ('phone-only','rider','Phone Only',null,'+2339','pending','offline')`);
-    await as(db, 'anon');
-    assert.equal((await db.query("select public.password_setup_action('rider',' LEGACY@example.test ') as action")).rows[0].action, 'signup');
-    assert.equal((await db.query("select public.password_setup_action('rider','+2339') as action")).rows[0].action, 'unavailable');
-    assert.equal((await db.query("select public.password_setup_action('manager','support.deliveryboysgh@gmail.com') as action")).rows[0].action, 'unavailable');
-    assert.equal((await db.query("select public.password_setup_action('customer','support.deliveryboysgh@gmail.com') as action")).rows[0].action, 'unavailable');
-    assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'recovery');
-    await db.exec(`reset role; insert into auth.users(id,email,email_confirmed_at) values ('${legacyAuth}','legacy@example.test',now())`);
-    await as(db, 'authenticated', legacyAuth, linkJwt('legacy@example.test', 'email/signup'));
-    assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows[0], { auth_user_id: legacyAuth, email: 'legacy@example.test' });
-    assert.equal((await db.query('select * from public.signup_confirmation_identity()')).rows[0].auth_user_id, legacyAuth);
-    await assert.rejects(db.query("select * from public.password_setup_identity('customer')"), /needs review/);
-    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
-    await assert.rejects(db.query("select public.prepare_rider_verification('email-legacy')"), /Verified rider/);
-    await assert.rejects(db.query(`select public.accept_delivery_order('${orders[0]}')`), /Verified sign-in/);
-    // A link is for setup only, even after choosing a password; a new password
-    // sign-in produces the allowed AMR and binds the existing profile.
-    await as(db, 'authenticated', legacyAuth, passwordJwt('legacy@example.test'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /confirmation or recovery/);
-    assert.equal((await db.query('select * from public.signup_confirmation_identity()')).rows.length, 0);
-    assert.deepEqual((await db.query("select * from public.resolve_delivery_identity('rider')")).rows[0], {
-      profile_id: 'email-legacy', auth_user_id: legacyAuth, needs_onboarding: false,
-    });
-    assert.equal((await db.query(`select * from public.accept_delivery_order('${orders[0]}')`)).rows[0].rider_id, 'email-legacy');
-    await as(db, 'authenticated', legacyAuth, linkJwt('legacy@example.test', 'recovery'));
-    assert.equal((await db.query("select * from public.password_setup_identity('rider')")).rows.length, 1);
-    assert.equal((await db.query('select * from public.signup_confirmation_identity()')).rows.length, 0);
-    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
-    // If another request creates the Auth account first, an email-link AMR
-    // can still choose a password, but it never becomes an app login.
-    await as(db, 'authenticated', legacyAuth, linkJwt('legacy@example.test', 'magiclink'));
-    assert.equal((await db.query("select * from public.password_setup_identity('rider')")).rows.length, 1);
-    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
-    await assert.rejects(db.query("select public.prepare_rider_verification('email-legacy')"), /Verified rider/);
-    await as(db, 'authenticated', ids.manager, linkJwt('support.deliveryboysgh@gmail.com', 'magiclink'));
-    assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
-    await assert.rejects(db.query("select * from public.password_setup_identity('customer')"), /needs review/);
-    await as(db, 'authenticated', legacyAuth, linkJwt('legacy@example.test', 'otp'));
-    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /confirmation or recovery/);
-    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
-    // Even a mixed AMR cannot turn a setup/code session into app access.
-    for (const link of ['email/signup', 'recovery', 'magiclink', 'otp']) {
-      const mixed = JSON.stringify({ email: 'legacy@example.test', amr: [{ method: 'password' }, { method: link }] });
-      await as(db, 'authenticated', legacyAuth, mixed);
-      assert.deepEqual((await db.query('select * from public.password_registration_identity()')).rows, []);
-      await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /sign-in required/);
-      await as(db, 'authenticated', ids.manager, JSON.stringify({ email: 'support.deliveryboysgh@gmail.com', amr: [{ method: 'oauth' }, { method: link }] }));
+    await db.exec(`alter table public.users alter column role drop not null;
+      insert into public.users(id,role,name,email) values
+      ('held-manager','manager','Owner','support.deliveryboysgh@gmail.com'),
+      ('held-other','legacy-role','Legacy','legacy-role@example.test'),
+      ('held-null-role',null,'No Role','null-role@example.test');`);
+    await db.exec(migration);
+    await db.exec(migration);
+    for (const claims of [jwt('support.deliveryboysgh@gmail.com'), passwordJwt('support.deliveryboysgh@gmail.com')]) {
+      await as(db, 'authenticated', ids.manager, claims);
       assert.deepEqual((await db.query('select * from public.my_manager_identity()')).rows, []);
+      assert.deepEqual((await db.query('select * from public.my_step1_manager_identity()')).rows, []);
+      await assert.rejects(db.query('select * from public.link_auth_user()'), /Account needs review/);
     }
+    await db.exec('reset role');
+    assert.deepEqual((await db.query("select app_user_id,app_role from deliveryboys_rider_guard.legacy_profile_emails where app_user_id in ('held-manager','held-other','held-null-role') order by app_user_id")).rows,
+      [{ app_user_id: 'held-manager', app_role: 'manager' }, { app_user_id: 'held-null-role', app_role: null },
+        { app_user_id: 'held-other', app_role: 'legacy-role' }]);
+    for (const id of ['held-manager', 'held-other', 'held-null-role']) {
+      await assert.rejects(db.query(`update public.users set auth_user_id='${ids.manager}' where id='${id}'`), /Account needs review/);
+      await assert.rejects(db.query(`update public.users set email='changed@example.test' where id='${id}'`), /Account needs review/);
+      await assert.rejects(db.query(`delete from public.users where id='${id}'`), /Account needs review/);
+    }
+    assert.deepEqual((await db.query("select auth_user_id from public.users where id='held-manager'")).rows, [{ auth_user_id: null }]);
+  } finally { await db.close(); }
+});
+
+const setupJwt = (email, methods = ['recovery']) => JSON.stringify({
+  email, session_id: '99999999-9999-4999-8999-999999999999',
+  app_metadata: { provider: 'email' }, amr: methods.map(method => ({ method })),
+});
+
+test('held profiles cannot be bound by password, signup, Google, link RPC or recovery even after Auth auto-linking', async () => {
+  const db = await setup({ applyMigration: false });
+  const login = '88888888-8888-4888-8888-888888888888';
+  try {
+    // A pre-existing, unconfirmed Auth login is deliberately NOT a profile link.
+    await db.query("insert into auth.users(id,email,encrypted_password) values ($1,'historical@example.test','existing-hash')", [login]);
+    await db.query("insert into auth.identities(user_id,provider) values ($1,'email')", [login]);
+    await db.exec(migration);
+    const before = (await db.query("select * from public.users where id='legacy'")).rows[0];
+    // Auth is intentionally unchanged by this migration: simulate Supabase
+    // auto-linking and confirmation, rather than claiming it is prevented.
+    assert.equal((await db.query(`select count(*)::int n from pg_trigger t join pg_class c on c.oid=t.tgrelid
+      join pg_namespace n on n.oid=c.relnamespace where n.nspname='auth' and c.relname in ('users','identities') and not t.tgisinternal`)).rows[0].n, 0);
+    await db.query("insert into auth.identities(user_id,provider) values ($1,'google')", [login]);
+    await db.query("update auth.users set email_confirmed_at=now(),encrypted_password=null where id=$1", [login]);
+    const authBeforeAppCalls = (await db.query('select * from auth.users where id=$1', [login])).rows[0];
+    await as(db, 'service_role');
+    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
+    await as(db, 'authenticated', login, passwordJwt('historical@example.test'));
+    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
+    await assert.rejects(db.query("select * from public.register_direct_rider('X','historical@example.test',null,'car','GH-1',null,null)"), /Account needs review/);
+    await assert.rejects(db.query('select * from public.link_auth_user()'), /Account needs review/);
+    await as(db, 'authenticated', login, jwt('historical@example.test'));
+    await assert.rejects(db.query("select * from public.begin_google_rider_onboarding()"), /Account needs review/);
+    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
+    await as(db, 'authenticated', login, setupJwt('historical@example.test'));
+    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
+    await assert.rejects(db.query("select public.save_signup_name('Changed')"), /Verified sign-in required/);
+    await as(db, 'authenticated', login, linkJwt('historical@example.test', 'email/signup'));
+    await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
+    assert.deepEqual((await db.query('select * from public.password_registration_identity()')).rows, []);
+    await db.exec('reset role');
+    assert.deepEqual((await db.query("select * from public.users where id='legacy'")).rows[0], before);
+    assert.deepEqual((await db.query('select * from auth.users where id=$1', [login])).rows[0], authBeforeAppCalls);
+    assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.profile_bindings where app_user_id='legacy'")).rows[0].n, 0);
+    for (const signature of ['public.claim_legacy_profile(text,text)', 'public.attest_legacy_profile_email(text,text,text)', 'public.prepare_legacy_password_setup(text,text,text,text)']) {
+      assert.equal((await db.query('select to_regprocedure($1) procedure', [signature])).rows[0].procedure, null);
+    }
+  } finally { await db.close(); }
+});
+
+test('the hold refuses public and private binding, email change and profile deletion', async () => {
+  const db = await setup();
+  try {
+    await as(db, 'anon');
+    await assert.rejects(db.query("update public.users set email='changed@example.test' where id='legacy'"), /Account needs review/);
+    await assert.rejects(db.query("delete from public.users where id='legacy'"), /Account needs review/);
+    await db.exec('reset role');
+    await assert.rejects(db.query("update public.users set auth_user_id=$1 where id='legacy'", [ids.signup]), /Account needs review/);
+    await assert.rejects(db.query("insert into deliveryboys_rider_guard.profile_bindings(app_user_id,auth_user_id,app_role,completed_at) values('legacy',$1,'rider',now())", [ids.signup]), /Account needs review/);
+    assert.deepEqual((await db.query("select email,auth_user_id from public.users where id='legacy'")).rows[0],
+      { email: 'historical@example.test', auth_user_id: null });
+  } finally { await db.close(); }
+});
+
+test('same-role signup is blocked by a held profile while another role remains available', async () => {
+  const db = await setup();
+  const login = '88888888-8888-4888-8888-888888888888';
+  try {
+    await db.query("insert into auth.users(id,email,email_confirmed_at) values ($1,'historical@example.test',now())", [login]);
+    await db.query("insert into auth.identities(user_id,provider) values ($1,'google')", [login]);
+    await as(db, 'authenticated', login, passwordJwt('historical@example.test'));
+    await assert.rejects(db.query("select * from public.register_direct_rider('R','HISTORICAL@example.test',null,'car','GH-1',null,null)"), /Account needs review/);
+    const customer = (await db.query("select id,role from public.register_direct_customer('New customer','historical@example.test',null)")).rows[0];
+    assert.equal(customer.role, 'customer');
+    assert.notEqual(customer.id, 'legacy');
+    await as(db, 'authenticated', login, jwt('historical@example.test'));
+    assert.deepEqual((await db.query('select * from public.begin_google_customer_onboarding()')).rows[0],
+      { profile_id: customer.id, needs_onboarding: false });
+    await assert.rejects(db.query('select * from public.begin_google_rider_onboarding()'), /Account needs review/);
+    await as(db, 'service_role');
+    assert.equal((await db.query("select public.password_setup_action('customer','historical@example.test') action")).rows[0].action, 'recovery');
+    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
+    await db.exec('reset role');
+    assert.equal((await db.query("select auth_user_id from public.users where id='legacy'")).rows[0].auth_user_id, null);
+    assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.profile_bindings where app_user_id='legacy'")).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('an email changed before migration is still held and a phone-only profile has no claim path', async () => {
+  const db = await setup({ applyMigration: false });
+  const login = '88888888-8888-4888-8888-888888888888';
+  try {
+    await as(db, 'anon');
+    await db.query("update public.users set email='changed-before@example.test' where id='legacy'");
+    await db.exec(`reset role; insert into public.users(id,role,name,email,phone,status,availability)
+      values('phone-only','rider','Phone Only',null,'+2339','pending','offline')`);
+    await db.exec(migration);
+    await db.query("insert into auth.users(id,email,email_confirmed_at) values ($1,'changed-before@example.test',now())", [login]);
+    await as(db, 'authenticated', login, passwordJwt('changed-before@example.test'));
+    await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /Account needs review/);
+    await assert.rejects(db.query("select * from public.register_direct_rider('R','changed-before@example.test',null,'car','GH-1',null,null)"), /Account needs review/);
+    await as(db, 'service_role');
+    assert.equal((await db.query("select public.password_setup_action('rider','changed-before@example.test') action")).rows[0].action, 'review');
+    assert.equal((await db.query("select public.password_setup_action('rider','+2339') action")).rows[0].action, 'unavailable');
+    await db.exec('reset role');
+    await assert.rejects(db.query("update public.users set email='phone@example.test' where id='phone-only'"), /Account needs review/);
+    assert.equal((await db.query("select auth_user_id from public.users where id='phone-only'")).rows[0].auth_user_id, null);
+  } finally { await db.close(); }
+});
+
+test('account lookup is server-only and bound recovery retries preserve the same Auth/profile link', async () => {
+  const db = await setup();
+  try {
+    for (const role of ['anon','authenticated']) {
+      await as(db, role, role === 'authenticated' ? ids.pending : '', passwordJwt('pending@example.test'));
+      await assert.rejects(db.query("select public.password_setup_action('rider','pending@example.test')"), /permission denied/);
+    }
+    await as(db, 'service_role');
+    assert.equal((await db.query("select public.password_setup_action('rider','pending@example.test') action")).rows[0].action, 'recovery');
+    assert.equal((await db.query("select public.password_setup_action('rider','historical@example.test') action")).rows[0].action, 'review');
+    assert.equal((await db.query("select public.password_setup_action('rider','missing@example.test') action")).rows[0].action, 'unavailable');
+    await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test'));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows,
+        [{ auth_user_id: ids.pending, email: 'pending@example.test', profile_id: 'pending' }]);
+    }
+    await assert.rejects(db.query("select * from public.password_setup_identity('customer')"), /Account needs review/);
+    assert.equal((await db.query('select public.my_user_id() id')).rows[0].id, null);
+    assert.equal((await db.query('select public.is_manager() allowed')).rows[0].allowed, false);
+    await assert.rejects(db.query("select public.save_signup_name('Recovery')"), /Verified sign-in required/);
+    await assert.rejects(db.query("select public.submit_step2_rider_application('car','GH-1')"), /Verified sign-in required/);
+    await db.exec('reset role');
+    assert.equal((await db.query("select auth_user_id from public.users where id='pending'")).rows[0].auth_user_id, ids.pending);
+    assert.equal((await db.query("select count(*)::int n from deliveryboys_rider_guard.profile_bindings where app_user_id='pending'")).rows[0].n, 0);
+  } finally { await db.close(); }
+});
+
+test('recovery identity rejects mixed, wrong-method and mismatched account sessions', async () => {
+  const db = await setup();
+  try {
+    for (const methods of [['recovery','password'], ['recovery','oauth'], ['email/signup'], ['magiclink'], ['otp'], ['password']]) {
+      await as(db, 'authenticated', ids.pending, setupJwt('pending@example.test', methods));
+      await assert.rejects(db.query("select * from public.password_setup_identity('rider')"), /Account needs review/);
+    }
+    await as(db, 'authenticated', ids.other, setupJwt('pending@example.test'));
+    assert.deepEqual((await db.query("select * from public.password_setup_identity('rider')")).rows,
+      [{ auth_user_id: ids.other, email: 'other@example.test', profile_id: 'other' }]); // signed token's forged email is ignored
+    await db.exec('reset role');
+    assert.equal((await db.query("select auth_user_id from public.users where id='pending'")).rows[0].auth_user_id, ids.pending);
   } finally { await db.close(); }
 });
 
@@ -709,7 +867,7 @@ test('ambiguous profiles and conflicting Auth bindings fail closed for setup and
   try {
     await db.exec(`insert into public.users(id,role,name,email,status,availability)
       values ('duplicate','rider','Duplicate','APPROVED@example.test','pending','offline')`);
-    await as(db, 'anon');
+    await as(db, 'service_role');
     assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'unavailable');
     await as(db, 'authenticated', ids.approved, passwordJwt('approved@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /needs review/);
@@ -718,8 +876,8 @@ test('ambiguous profiles and conflicting Auth bindings fail closed for setup and
     await db.exec(`reset role; delete from public.users where id='duplicate';
       insert into deliveryboys_rider_guard.profile_bindings(app_user_id,auth_user_id,app_role,completed_at)
       values('approved','${ids.other}','rider',now())`);
-    await as(db, 'anon');
-    assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'unavailable');
+    await as(db, 'service_role');
+    assert.equal((await db.query("select public.password_setup_action('rider','approved@example.test') as action")).rows[0].action, 'review');
     await as(db, 'authenticated', ids.approved, passwordJwt('approved@example.test'));
     await assert.rejects(db.query("select * from public.resolve_delivery_identity('rider')"), /needs review/);
     await as(db, 'authenticated', ids.approved, linkJwt('approved@example.test', 'recovery'));

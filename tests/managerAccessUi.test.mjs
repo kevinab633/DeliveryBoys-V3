@@ -135,6 +135,7 @@ test('a failed password or rejected server identity leaves no manager session', 
   try {
     await change(second.root.findByProps({ 'aria-label': 'Password' }), crypto.randomUUID());
     await submit(second);
+    assert.match(text(second), /Account needs review/);
     assert.match(text(second), /Manager access could not be confirmed/);
     assert.equal(session, null); assert.equal(useAuthStore.getState().user, null);
   } finally { await dispose(second); }

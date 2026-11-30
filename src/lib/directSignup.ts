@@ -8,7 +8,7 @@ async function register(client: SupabaseClient, operation: string, parameters: R
   const { data, error } = await client.rpc(operation, parameters);
   if (error) {
     if (error.code === '23505') throw new Error('An account for this email and role already exists. Sign in instead.');
-    if (error.code === '42501') throw new Error('Your session or email cannot be used to sign up. Please sign in again or contact support.');
+    if (error.code === '42501') throw new Error('Account needs review. Please contact support.');
     if (error.code === '22023') throw new Error('Check your name, email, optional phone and vehicle details and try again.');
     console.warn('[signup] Server registration unavailable:', error.code || 'unknown error');
     throw new Error('Sign-up is temporarily unavailable. Please try again later.');

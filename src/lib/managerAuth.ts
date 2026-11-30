@@ -20,7 +20,7 @@ export async function resolveManagerIdentity(client: SupabaseClient): Promise<{ 
   if (error) throw new Error('Manager verification is unavailable. Please try again.');
   const identity = Array.isArray(data) && data.length === 1 ? data[0] : null;
   if (!identity || typeof identity.app_user_id !== 'string' || !identity.app_user_id || identity.auth_user_id !== authUserId) {
-    throw new Error('Manager access could not be confirmed. Ask an administrator to review the manager profile and sign-in method.');
+    throw new Error('Account needs review. Manager access could not be confirmed. Ask an administrator to review the manager profile and sign-in method.');
   }
 
   // Do not combine a response from one session with a later Auth session.

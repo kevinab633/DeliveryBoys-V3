@@ -173,7 +173,7 @@ test('a profile for another role does not replace the requested role', async () 
 test('support Google email without a customer row is signed out and never creates a customer or manager', async () => {
   const email = 'support.deliveryboysgh@gmail.com';
   session = google(email); profiles = [customer(email, { id: 'manager', role: 'manager', name: 'Owner' })];
-  await assert.rejects(callback('customer'), /cannot be used for this role/);
+  await assert.rejects(callback('customer'), /Account needs review/);
   assert.equal(session, null); assert.equal(useAuthStore.getState().user, null);
   assert.deepEqual(profiles.map(p => p.role), ['manager']); assert.deepEqual(calls.at(-1), ['signOut', { scope: 'local' }]);
   const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
@@ -185,7 +185,7 @@ test('generic Google sign-in rejects manager use, unverified Google, lookup erro
   await assert.rejects(callback('manager'), /verified manager sign-in/);
   assert.equal(session, null); assert.equal(profiles.length, 0); assert.ok(!calls.some(c => c[0] === 'rpc' || c[0] === 'lookup'));
   calls.length = 0; session = { ...google('no@example.test'), email_confirmed_at: null };
-  await assert.rejects(callback('customer'), /did not complete/);
+  await assert.rejects(callback('customer'), /Account needs review/);
   assert.ok(!calls.some(c => c[0] === 'rpc')); assert.equal(session, null);
   calls.length = 0; session = google('failure@example.test'); profiles = [customer('failure@example.test')]; lookupError = new Error('Lookup offline');
   await assert.rejects(callback('customer'), /Lookup offline/);

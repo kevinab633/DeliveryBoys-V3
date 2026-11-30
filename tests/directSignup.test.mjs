@@ -31,6 +31,8 @@ test('unavailable, duplicate, unexpected role, and non-pending server replies fa
   await assert.rejects(requestCustomerSignup(mock.client, { name: 'A' }), /temporarily unavailable/);
   mock = mockClient({ data: null, error: { code: '23505' } });
   await assert.rejects(requestCustomerSignup(mock.client, { name: 'A' }), /already exists/);
+  mock = mockClient({ data: null, error: { code: '42501' } });
+  await assert.rejects(requestCustomerSignup(mock.client, { name: 'A' }), /Account needs review/);
   mock = mockClient({ data: [{ id: 'x', role: 'manager' }], error: null });
   await assert.rejects(requestCustomerSignup(mock.client, { name: 'A' }), /could not be confirmed/);
   mock = mockClient({ data: [{ id: 'x', role: 'rider', status: 'approved', availability: 'online' }], error: null });

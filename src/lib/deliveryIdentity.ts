@@ -36,7 +36,7 @@ export async function resolveDeliveryIdentity(client: SupabaseClient, role: Deli
   const email = user.email.trim().toLowerCase();
   const { data, error } = await client.rpc('resolve_delivery_identity', { p_role: role });
   if (error) {
-    if (error.code === '42501') throw new Error('Your sign-in or account needs review. Please contact support.');
+    if (error.code === '42501') throw new Error('Account needs review. Please contact support.');
     throw new Error('Account verification is unavailable. Please try again.');
   }
   if (!Array.isArray(data) || data.length > 1) throw new Error('Your account profile could not be confirmed.');

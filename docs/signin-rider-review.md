@@ -21,24 +21,35 @@ contact-only interfaces as a competing deployment path.
   obtains an Auth user, calls the role-specific identity RPC, checks the same
   Auth user again and rereads the selected profile before opening it. Persisted
   sessions and Auth changes are rechecked before role-specific UI is shown.
-- An existing email profile without a usable password can request an email
-  confirmation/recovery link at `/auth/password?role=customer|rider`, open it
-  in the **same browser**, choose a password, and then sign in with email and
-  password. If there is no Auth account, the client calls Supabase's
-  `signInWithOtp` **email-link API only for this setup**. The intended Auth
-  implementation creates the missing Auth account with a server-generated
-  secret, not a browser-chosen initial password, and sends a confirmation
-  link. No code-entry UI is provided. If an Auth account already exists, it
-  uses password recovery. A race may yield a `magiclink` session; the SQL
-  permits that session only for password setup, **not** delivery or manager
-  sign-in. The link holder must set a password and the temporary session is
-  ended before normal sign-in. Confirm this precise behavior in the deployed
-  Auth version before release; an email-link API is not an email-only app login.
-- A phone-only profile has **no supported sign-in or migration path** yet. It
-  needs an email added through a separately reviewed, ownership-verifying
-  support procedure before the link/set-password or Google flows can work.
-  No such procedure is implemented by this PR. Do not create a second rider
-  profile as a substitute.
+- **Unlinked profiles are held.** Any existing profile, including a manager,
+  without a stored Auth link or private binding is ineligible for automatic binding.
+  Email links, password setup, Google and signup all refuse to attach it and
+  report **Account needs review** when an authenticated operation is checked.
+  A private snapshot prevents later normalized-email changes or deletion of
+  held rows from bypassing the hold or same-role duplicate check. The snapshot
+  is not ownership proof.
+  There is no claim, attestation, ownership-review or release operation in
+  this PR. A profile with no email, including a phone-only profile, remains on
+  hold; phone is not a sign-in identifier. No profile is deleted.
+- Already-linked customer/rider profiles can request a recovery link at
+  `/auth/password?role=customer|rider`. The public request response is generic;
+  only a server-only lookup can decide whether to send a link. The user opens
+  it in the requesting browser, sets a password and signs in normally. The
+  recovery session cannot claim or bind a profile. If the password update
+  fails, the existing binding remains unchanged and the user can request a new
+  link; each attempt rechecks the same role, verified Auth ID, email and
+  profile ID. A separate in-memory recovery client prevents a sign-in in
+  another browser tab from changing the target login. The recheck and the Auth
+  password update are not one atomic transaction; a concurrent Auth/profile
+  change between them is not locked. Refreshing or closing the setup page
+  requires a new link. The link session is not a delivery or manager session.
+- This hold applies to **application profiles**, not the separate Supabase
+  Auth account. Normal signup or Google may create or auto-link an Auth account
+  before the app rejects a held profile. No Auth table trigger, Auth setting or
+  automatic-linking behavior is changed. The role-specific duplicate check
+  prevents creating a second same-role application profile, even though the
+  initial Auth signup can already have occurred. Existing profiles in another
+  role do not by themselves block profile signup for the selected role.
 - New email signup collects email and password, sends a confirmation link,
   closes that temporary link session, and asks the user to sign in with the
   password. If no profile exists for the selected role, the user explicitly
@@ -53,12 +64,14 @@ contact-only interfaces as a competing deployment path.
 - Manager sign-in remains **Google or the existing Supabase email/password for
   `support.deliveryboysgh@gmail.com` only**. It never uses contact-only login
   or an email-link substitute. `my_manager_identity()` resolves exactly one
-  complete support-email manager row; it never creates or links one. A row
-  linked to a different Auth user or duplicate manager rows fail closed. The
-  dashboard rechecks on entry, Auth events and return to the foreground. Existing
-  credentials and providers must already be configured; this PR provisions
-  neither. The trigger's support-account check does not require a manager row,
-  whereas opening the dashboard does.
+  complete support-email manager row already linked to that same Auth login;
+  it never creates or links one. Unlinked, differently linked or duplicate
+  manager rows fail closed with account-review wording. The dashboard rechecks
+  on entry, Auth events and return to the foreground. Existing credentials and
+  providers must already be configured; this PR provisions neither. Database
+  support-account authority is still based on the verified support login and
+  does not require a manager row; the hold prevents mapping an unlinked profile,
+  not all database actions by that support login.
 - The step-2 linked customer-to-rider API is retained. Its validated transition
   can only set pending/offline and updates the private role binding so the
   rider can sign in again; duplicate/conflicting profiles fail closed. It does
@@ -120,95 +133,135 @@ race acceptance or be abused. The proposed trigger blocks direct assignment,
 transition to accepted, and advancing an unassigned order, but does not secure
 other order fields or trusted owner/service code.
 
+## Setup endpoint and Supabase Auth linking
+
+`api/password-setup.js` runs on the trusted server. Configure
+`NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and an exact HTTPS
+`PASSWORD_SETUP_ORIGIN` there only; never expose the service key to the
+browser. The Vercel API path is excluded from the SPA rewrite. A Vite-only
+static dev server does not implement this endpoint. The setup page disables
+the SDK's automatic PKCE callback and exchanges the recovery code through the
+endpoint using the original browser's verifier. It removes the code from
+browser history and is served with a no-referrer/no-store policy. The request
+endpoint never returns the lookup result and never creates or binds a profile.
+Public request responses are uniform, although timing and mail-delivery side
+channels still need separate review.
+
+Supabase's normal Auth signup, recovery and Google auto-link behavior remain
+unchanged. Google can auto-link a verified provider to an existing Auth account
+with the same email before the app receives the session; the hold protects the
+application profile, **not** Auth identities, passwords or metadata. A new
+same-role signup can create an Auth account before profile registration is
+refused. These are explicit scope choices, not guarantees of no Auth mutation.
+The endpoint sends recovery only when the server finds exactly one matching,
+already-linked profile and Auth login. Recovery does not establish a new link.
+
 ## SQL statement inventory, in file order
 
 The SQL file itself is the complete statement list; this inventory groups
-repeated grants and policies without omitting categories.
+repeated grants and policies without omitting categories. In file order:
 
-1. `BEGIN`; create private `deliveryboys_rider_guard` schema and revoke client
-   schema access. Add `public.users.onboarding_completed` and additive
-   `selfie_url`, with a comment on private selfie storage.
-2. Create private `profile_bindings`, `transition_context`,
-   `verification_submissions`, `verification_used_objects`,
+1. `BEGIN`; abort if the known historical `account_identity_links` table,
+   identity-draft RPCs or an overloaded `link_auth_user` are installed. Create
+   private `deliveryboys_rider_guard` schema and revoke client schema access.
+   Add `public.users.onboarding_completed` and additive `selfie_url`, with a
+   comment on private selfie storage.
+2. Create private `profile_bindings` and `transition_context`; enable RLS and
+   revoke client table privileges. Create `legacy_profile_emails`, snapshot all
+   currently unlinked profiles by original role and email, enable RLS and
+   revoke client/service access to the inventory. Install the
+   `deliveryboys_pr8_held_profile` and `deliveryboys_pr8_held_binding` triggers
+   so held rows cannot be attached, re-emailed or deleted through those tables.
+3. Create private `verification_submissions`, `verification_used_objects`,
    `verification_current`, and `rider_profile_photos`; enable RLS and revoke
    client table privileges.
-3. Insert the private, 10 MB JPEG/PNG/WebP bucket if absent. The `DO` preflight
+4. Insert the private, 10 MB JPEG/PNG/WebP bucket if absent. The `DO` preflight
    aborts on an incompatible existing bucket, disabled Storage RLS, or client
    roles with bypass privileges; it does not alter an incompatible bucket.
-4. Create/revoke private verified-email, password, Google, delivery-session and
+5. Create/revoke private verified-email, password, Google, delivery-session and
    password-setup-session helpers using confirmed Auth data and signed AMR.
-5. Create/revoke private `register_profile`, the two authenticated-only public
+6. Create/revoke private `register_profile`, the two authenticated-only public
    registration wrappers, and `password_registration_identity`.
-6. Create/revoke private `resolve_existing_profile` and grant authenticated
-   `resolve_delivery_identity`. Create `password_setup_action` (anon and
-   authenticated), `signup_confirmation_identity` and
-   `password_setup_identity` (authenticated). These enforce role, email and
-   conflict checks as described above.
-7. Create the private Google email/begin/complete functions and the four
+7. Create/revoke private `resolve_existing_profile` and grant authenticated
+   `resolve_delivery_identity`. Create `password_setup_action` for service
+   role only, plus authenticated-only `signup_confirmation_identity` and
+   `password_setup_identity`. These enforce role, email, hold and conflict
+   checks; no profile-claim function is provided.
+8. Create the private Google email/begin/complete functions and the four
    authenticated customer/rider wrappers. Replace the authenticated step-2
    application function in place with the pending/offline transition and
    private-binding update.
-8. Create private verified manager/rider helpers, public manager boolean and
-   Storage upload/read booleans with the grants needed by triggers/RLS.
-9. Recreate this migration's three restrictive bucket-mutation policies;
-   remove its old rollback quarantine if present; recreate its two permissive
-   and four restrictive object policies. Other policies are not dropped.
-10. Create and grant `prepare_rider_verification`,
+9. Create private verified manager/rider helpers. Replace `my_user_id`,
+   `is_manager`, `save_signup_name` and `link_auth_user` with session and
+   already-linked-only checks. Create public manager and Storage upload/read
+   booleans with the grants needed by triggers and RLS.
+10. Recreate this migration's three restrictive bucket-mutation policies;
+    remove its old rollback quarantine if present; recreate its two permissive
+    and four restrictive object policies. Other policies are not dropped.
+11. Create and grant `prepare_rider_verification`,
     `rider_verification_documents`, `my_step1_manager_identity`,
     `my_manager_identity`, `submit_rider_verification`, and the intentionally
-    public profile-photo-only RPC.
-11. Create the private `guard_user_fields` function and the
+    public profile-photo-only RPC. Manager profile resolution requires an
+    existing link to the verified support login.
+12. Create the private `guard_user_fields` function and the
     `rider_server_guard_users` before-insert/update trigger. It protects the
     listed role, status, approval, onboarding and private-submission fields,
     allowing only the narrow server transition contexts.
-12. Create authenticated `accept_delivery_order(uuid)`, private
+13. Create authenticated `accept_delivery_order(uuid)`, private
     `guard_order_assignment`, and the `rider_server_guard_orders` trigger.
     `COMMIT` closes the transaction. The file deletes no historical users or
     orders and does not replace their existing permissive RLS policies.
 
+The migration does not modify `auth.users`, `auth.identities`, Auth triggers
+or Auth configuration. It does not replace the existing broad users/orders RLS
+policies or delete historical rows. The proposed rollback retains the hold
+inventory and profile/binding guards as a profile quarantine.
+
 ## Release blockers and limitations
 
-1. **Identity and RLS:** the existing `public.users` ALL and `public.orders`
+1. **Identity and RLS:** existing `public.users` ALL and `public.orders`
    SELECT/INSERT/UPDATE policies remain permissive, including anonymous
-   access. A profile-less or setup-link session does not have "no data
-   access". Triggers guard selected mutations, not arbitrary reads/deletes,
-   contact edits, approved-rider availability, other order tampering, or
-   forged broadcasts. `public.is_manager()` is unchanged and other policies
-   using it must be audited. The verified app UI is not a substitute for RLS.
-2. **Legacy ownership:** initial email-to-profile binding remains weak because
-   the public profile email is editable. Existing `link_auth_user()` can create
-   a customer and has a unique `auth_user_id`; it is not assumed to safely
-   choose roles or the support row. A maliciously created unconfirmed Auth
-   account, later confirmed by the email owner outside the intended setup flow,
-   can also undermine legacy account ownership. Review pre-account takeover,
-   email-change and link recovery, bind existing profiles using trusted proof,
-   and enforce RLS before rollout. Existing profile email editing does not
-   change the Auth email and can make subsequent revalidation fail; a verified
-   email-change workflow is still needed. Phone-only migration is unresolved.
-3. **Auth behavior:** verify the actual deployed Auth version, email
-   confirmation enabled server-side, link-only email templates, PKCE and the
-   redirect allowlist for `/auth/confirm`, `/auth/set-password`, Google and
-   manager callbacks, including the appended flow identifier and same-browser
-   requirements. Verify that missing-account email-link signup uses a secret
-   unknown to the requester, that unconfirmed accounts/recovery are handled
-   safely, and that update-password ends other sessions. The expected PKCE AMR
-   values are `email/signup`, `recovery`, `magiclink`, `password`, and `oauth`;
-   upstream source is not proof of the deployed version. Confirm support
-   credentials/providers without creating or changing them in this PR.
+   access. A setup-link session is not an application identity, but broad
+   pre-existing policies still allow data access independently of it. Triggers
+   protect selected fields and tracked legacy emails, not every read/delete,
+   contact edit, approved-rider availability, order mutation or forged
+   broadcast. Full identity/RLS and service authorization remain step 3.
+2. **Held profiles:** every existing unlinked profile, including a manager,
+   remains blocked; the migration contains no operation to release, attest or
+   claim it. A migration-time email snapshot cannot repair an address changed beforehand.
+   Profiles linked before this migration may need a separate audit, because
+   this migration cannot prove their original linking history. The list of
+   affected profiles is being handled separately; no live query was run here.
+3. **Hosted Auth gate:** verify the existing linked-account recovery flow,
+   mail templates, PKCE challenge and redirect preservation, `recovery` AMR,
+   strict redirect allowlist, exact origin, session revocation and same-browser
+   behavior in an owner-approved non-production environment before rollout.
+   Confirm the owner has the required read/trigger privileges and that no
+   already-installed `password_setup_identity(text)` has an incompatible
+   return type; a conflicting function must not be dropped without approval.
+   The migration aborts if the known historical private identity-link table,
+   its public binding RPCs or a `link_auth_user` overload exist. It cannot
+   discover every unknown binding path: inspect other installed definer RPCs,
+   triggers and private link tables in an authorized non-live schema copy.
+   The local Vercel routing transform excludes `/api` and `/api/*` from the
+   SPA fallback and applies no-store/no-referrer to the password callback;
+   this does not prove that the deployed function or secrets are configured.
+   Local PostgreSQL and mocks do not establish hosted behavior. Supabase Auth
+   can still create or auto-link accounts independently of the profile hold.
 4. **Method proof:** generic `oauth` AMR does not identify its provider after
    another linked identity is removed. The SQL rejects currently linked
    non-Google OAuth/SSO identities, but a previously issued token can outlive
    unlinking. Generic `password` AMR does not identify email vs phone; the SQL
    denies password sessions for Auth users with a phone or phone identity.
-   Provider-specific trusted session proof, provider configuration, session
-   revocation and authorized integration tests remain required for the exact
-   Google/email-only requirement. This can lock out a legitimate linked-phone
-   user until a reviewed migration; Google can still be used if allowed.
-5. **Abuse/enumeration:** anonymous `password_setup_action` distinguishes an
-   existing Auth account for an already public profile email. Email-link/signup
-   and recovery endpoints can be abused for mail or account creation; review
-   rate limits, CAPTCHA, enumeration and the eligibility endpoint before
-   exposing them. UI generic messaging does not eliminate network enumeration.
+   Provider-specific trusted session proof, provider configuration and session
+   revocation remain required. Legitimate linked-phone users may need a
+   reviewed migration; Google can still be used if allowed.
+5. **Abuse/enumeration:** `password_setup_action` is executable by service
+   role only, and the HTTP endpoint returns a uniform message. The endpoint
+   still needs a reviewed distributed rate limit/CAPTCHA, secret-safe logs,
+   email quota and timing/side-channel analysis. Supabase's independent Auth
+   endpoints and the existing public profile policy are outside that uniform
+   response. No distributed abuse control is implemented by this PR.
 6. **Storage and retention:** PGlite models metadata, not the deployed Storage
    service, object ownership, signed URLs, or the bytes. SQL trusts metadata;
    ensure clients cannot forge `storage.objects` through another API. MIME and
@@ -224,7 +277,10 @@ repeated grants and policies without omitting categories.
    a fast acceptance can fail or an order can remain local-only. Existing
    lifecycle writes, trusted definer/service code, and broadcasts remain
    insufficiently authorized. Step 3 is required.
-8. **Validation:** local tests use mocks and isolated PGlite, not real Supabase
-   Auth/Storage or production data. No preview or production tests were run.
-   Owner-approved integration tests and a deployment/rollback plan remain
-   necessary. Build warnings and dependency audit findings are not resolved.
+8. **Validation:** local tests use mocked Auth/Storage schemas, isolated PGlite
+   and PostgreSQL 15.20, not hosted Supabase Auth/Storage or production data.
+   Local PostgreSQL exercised migration locking, same-role signup and Google
+   races, held-profile/manager rejection, role-specific duplicates and linked
+   recovery retries. No preview or production tests were run. Owner-approved
+   integration tests and a deployment/rollback plan remain necessary. Build
+   warnings and dependency audit findings are not resolved.

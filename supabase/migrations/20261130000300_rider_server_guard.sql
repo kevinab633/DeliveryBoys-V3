@@ -1,13 +1,27 @@
 -- One coordinated deployment step for PR #8. NOT APPLIED BY THIS PR.
 -- Prerequisites: public.users/auth_user_id, auth.uid(), auth.jwt(), auth.users,
--- auth.identities and public.orders as in step 1. The legacy public.is_manager()
--- is left unchanged; this migration's own guard does not use it.
+-- auth.identities and public.orders as in step 1. The step-1 identity helpers
+-- are tightened so recovery sessions cannot become application identities.
 -- Run as the trusted database owner after reviewing docs/signin-rider-review.md.
 -- Existing policies and historical rows are not dropped or deleted here.
 -- This is not a substitute for step 3's identity, RLS and service-API work.
 -- The bucket, columns, private records and storage policies below are additive.
 
 begin;
+
+-- Historical identity drafts use a different private link table and RPCs.
+-- Do not guess whether their profiles are unlinked or leave a second binding
+-- path active. Stop atomically; no legacy object is changed or removed here.
+do $$
+begin
+  if to_regclass('deliveryboys_private.account_identity_links') is not null
+     or exists(select 1 from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+       where n.nspname = 'public' and (p.proname in ('register_google_profile', 'my_deliveryboys_identities', 'review_rider_application')
+         or (p.proname = 'link_auth_user' and p.pronargs <> 0))) then
+    raise exception 'Incompatible historical identity binding path is installed; stop for review';
+  end if;
+end;
+$$;
 
 create schema if not exists deliveryboys_rider_guard;
 revoke all on schema deliveryboys_rider_guard from public, anon, authenticated;
@@ -40,6 +54,58 @@ alter table deliveryboys_rider_guard.profile_bindings enable row level security;
 alter table deliveryboys_rider_guard.transition_context enable row level security;
 revoke all on deliveryboys_rider_guard.profile_bindings from public, anon, authenticated;
 revoke all on deliveryboys_rider_guard.transition_context from public, anon, authenticated;
+
+-- Existing unlinked profiles are on hold. Their public email was editable and
+-- is not proof of ownership. Keep an immutable, private snapshot so later email
+-- edits cannot free the old address for a same-role registration. This does
+-- not attest an owner, create an Auth account, or enable any claim path.
+create table if not exists deliveryboys_rider_guard.legacy_profile_emails (
+  app_user_id text primary key references public.users(id) on delete restrict,
+  app_role text,
+  initial_email text
+);
+insert into deliveryboys_rider_guard.legacy_profile_emails(app_user_id, app_role, initial_email)
+  select u.id, u.role::text, nullif(lower(trim(u.email)), '') from public.users u
+  where u.auth_user_id is null
+    and not exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = u.id)
+  on conflict (app_user_id) do nothing;
+alter table deliveryboys_rider_guard.legacy_profile_emails enable row level security;
+revoke all on deliveryboys_rider_guard.legacy_profile_emails from public, anon, authenticated, service_role;
+
+-- Even a privileged wrapper must not link a held profile. Deletion and changes
+-- to its stored email are also refused so the hold cannot be sidestepped through
+-- the pre-existing permissive public.users policy. Review is required to lift
+-- a hold; no release or email-attestation operation is supplied by this PR.
+create or replace function deliveryboys_rider_guard.guard_held_profile()
+returns trigger language plpgsql security definer set search_path = pg_catalog as $$
+begin
+  if exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = old.id) then
+    if tg_op = 'DELETE' then raise exception 'Account needs review' using errcode = '42501'; end if;
+    if new.auth_user_id is distinct from old.auth_user_id
+       or lower(trim(new.email)) is distinct from lower(trim(old.email)) then
+      raise exception 'Account needs review' using errcode = '42501';
+    end if;
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end;
+$$;
+revoke all on function deliveryboys_rider_guard.guard_held_profile() from public, anon, authenticated;
+create or replace trigger deliveryboys_pr8_held_profile before update or delete on public.users
+for each row execute function deliveryboys_rider_guard.guard_held_profile();
+
+create or replace function deliveryboys_rider_guard.guard_held_binding()
+returns trigger language plpgsql security definer set search_path = pg_catalog as $$
+begin
+  if exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = new.app_user_id) then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function deliveryboys_rider_guard.guard_held_binding() from public, anon, authenticated;
+create or replace trigger deliveryboys_pr8_held_binding before insert or update on deliveryboys_rider_guard.profile_bindings
+for each row execute function deliveryboys_rider_guard.guard_held_binding();
 
 -- Additive, private evidence and replay history. Paths and storage ETags must
 -- never be put in public.users. The current pointer is tied to the submitting
@@ -144,16 +210,18 @@ create or replace function deliveryboys_rider_guard.has_delivery_session()
 returns boolean language sql stable set search_path = pg_catalog as $$
   select deliveryboys_rider_guard.has_password_session() or deliveryboys_rider_guard.has_google_session();
 $$;
--- PKCE confirmation/recovery links are used only to set a password, never to
--- open a delivery or manager session. If an Auth account is created in a race,
--- Supabase can return a magiclink AMR rather than signup; that still permits
--- setup only. Verify deployed Auth's AMR values and link-only templates.
+-- The trusted setup endpoint sends a PKCE recovery link. Neither this session
+-- nor a normal signup-confirmation session opens a delivery or manager session.
+-- A mixed method cannot be substituted for this recovery-link session.
 create or replace function deliveryboys_rider_guard.has_password_setup_session()
 returns boolean language sql stable set search_path = pg_catalog as $$
-  select deliveryboys_rider_guard.has_verified_email() and (
-    coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
-    or coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
-    or coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false));
+  select deliveryboys_rider_guard.has_verified_email()
+    and coalesce(auth.jwt()->'amr' @> '[{"method":"recovery"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"password"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"oauth"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"magiclink"}]'::jsonb, false)
+    and not coalesce(auth.jwt()->'amr' @> '[{"method":"otp"}]'::jsonb, false);
 $$;
 revoke all on function deliveryboys_rider_guard.has_verified_email() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.has_password_session() from public, anon, authenticated;
@@ -211,6 +279,12 @@ begin
   -- duplicates or use an optional phone to decide account identity.
   perform pg_advisory_xact_lock(hashtextextended('binding:' || auth.uid()::text || ':' || p_kind, 0));
   perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
+  if exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l
+       where l.app_role = p_kind and l.initial_email = v_email)
+     or exists(select 1 from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email
+       and u.auth_user_id is null and not exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = u.id)) then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
   if exists(select 1 from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email)
      or exists(select 1 from deliveryboys_rider_guard.profile_bindings b where b.auth_user_id = auth.uid() and b.app_role = p_kind)
      or exists(select 1 from public.users u where u.auth_user_id = auth.uid() and u.role = p_kind) then
@@ -262,10 +336,10 @@ $$;
 revoke all on function public.password_registration_identity() from public, anon, authenticated;
 grant execute on function public.password_registration_identity() to authenticated;
 
--- Resolve and bind exactly one existing same-role email profile to the current
--- verified Auth ID. Initial matching of a legacy profile remains weak while
--- public.users email is publicly mutable; do not deploy before identity/RLS
--- review. A bound profile cannot be transferred by changing its public email.
+-- Resolve a previously linked profile only. Matching a public email, a
+-- confirmed Auth account or a Google identity is not proof that an unlinked
+-- profile belongs to that login. Such profiles remain on hold; conflicts fail
+-- without binding or creating an application profile.
 create or replace function deliveryboys_rider_guard.resolve_existing_profile(p_kind text)
 returns table(profile_id text, needs_onboarding boolean)
 language plpgsql set search_path = pg_catalog as $$
@@ -282,11 +356,20 @@ begin
     raise exception 'Verified email/password or Google sign-in required' using errcode = '42501';
   end if;
   select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
+  if v_email = 'support.deliveryboysgh@gmail.com' then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
   perform pg_advisory_xact_lock(hashtextextended('binding:' || auth.uid()::text || ':' || p_kind, 0));
   perform pg_advisory_xact_lock(hashtextextended('signup:' || p_kind || ':email:' || v_email, 0));
   select count(*) into v_count from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email;
   if v_count > 1 then raise exception 'Account needs review' using errcode = '42501'; end if;
-  if v_count = 0 then return; end if;
+  if v_count = 0 then
+    if exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_role = p_kind
+      and v_email = l.initial_email) then
+      raise exception 'Account needs review' using errcode = '42501';
+    end if;
+    return;
+  end if;
   select u.* into v_row from public.users u where u.role = p_kind and lower(trim(u.email)) = v_email for update;
   select b.* into v_binding from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_row.id for update;
   if (v_row.auth_user_id is not null and v_row.auth_user_id is distinct from auth.uid())
@@ -298,11 +381,16 @@ begin
        where c.app_user_id = v_row.id and c.auth_user_id <> auth.uid()) then
     raise exception 'Account needs review' using errcode = '42501';
   end if;
+  if exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = v_row.id)
+     or (v_binding.app_user_id is null and v_row.auth_user_id is null) then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
   if not v_row.onboarding_completed then
     if v_binding.app_user_id is null or v_binding.completed_at is not null then
       raise exception 'Account onboarding needs review' using errcode = '42501';
     end if;
   elsif v_binding.app_user_id is null then
+    -- This was already linked before this migration, not a new email claim.
     insert into deliveryboys_rider_guard.profile_bindings(app_user_id, auth_user_id, app_role, completed_at)
       values(v_row.id, auth.uid(), p_kind, clock_timestamp());
   elsif v_binding.completed_at is null then
@@ -320,10 +408,10 @@ $$;
 revoke all on function public.resolve_delivery_identity(text) from public, anon, authenticated;
 grant execute on function public.resolve_delivery_identity(text) to authenticated;
 
--- A profile with no Auth account needs signup confirmation; an existing Auth
--- account needs recovery. The response reveals Auth-account existence for an
--- already public profile email: rate limiting/abuse protection is a release
--- gate. The support address and ambiguous/conflicting bindings fail closed.
+-- This lookup is exclusively for the trusted server. It never creates or
+-- binds an account. Only a unique, already-linked customer/rider profile may
+-- receive a recovery link; unlinked, held, duplicate and conflicting rows fail
+-- closed. The public HTTP response does not disclose the result.
 create or replace function public.password_setup_action(p_role text, p_email text)
 returns text language plpgsql security definer set search_path = pg_catalog as $$
 declare
@@ -331,6 +419,7 @@ declare
   v_count bigint;
   v_auth_id uuid;
   v_row public.users%rowtype;
+  v_binding deliveryboys_rider_guard.profile_bindings%rowtype;
 begin
   if p_role is null or p_role not in ('customer','rider') or v_email is null
      or length(v_email) > 320 or strpos(v_email, '@') < 2 or right(v_email, 1) = '@'
@@ -338,20 +427,28 @@ begin
   select count(*) into v_count from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
   if v_count <> 1 then return 'unavailable'; end if;
   select u.* into v_row from public.users u where u.role = p_role and lower(trim(u.email)) = v_email;
-  if not v_row.onboarding_completed then return 'unavailable'; end if;
-  select count(*), min(a.id::text)::uuid into v_count, v_auth_id from auth.users a where lower(trim(a.email)) = v_email;
-  if v_count > 1 then return 'unavailable'; end if;
-  if (v_row.auth_user_id is not null and v_row.auth_user_id is distinct from v_auth_id)
-     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
-       where b.app_user_id = v_row.id and (b.auth_user_id is distinct from v_auth_id or b.app_role <> p_role))
-     or exists(select 1 from deliveryboys_rider_guard.verification_current c
-       where c.app_user_id = v_row.id and c.auth_user_id is distinct from v_auth_id) then
-    return 'unavailable';
+  if not v_row.onboarding_completed
+     or exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = v_row.id) then
+    return 'review';
   end if;
-  if v_auth_id is null then return 'signup'; end if;
+  select count(*), min(a.id::text)::uuid into v_count, v_auth_id from auth.users a where lower(trim(a.email)) = v_email;
+  if v_count <> 1 then return 'review'; end if;
+  select b.* into v_binding from deliveryboys_rider_guard.profile_bindings b where b.app_user_id = v_row.id;
+  if (v_row.auth_user_id is null and v_binding.app_user_id is null)
+     or (v_row.auth_user_id is not null and v_row.auth_user_id <> v_auth_id)
+     or (v_binding.app_user_id is not null and (v_binding.auth_user_id <> v_auth_id
+         or v_binding.app_role <> p_role or v_binding.completed_at is null))
+     or exists(select 1 from public.users u where u.id <> v_row.id and u.role = p_role and u.auth_user_id = v_auth_id)
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
+       where b.app_user_id <> v_row.id and b.app_role = p_role and b.auth_user_id = v_auth_id)
+     or exists(select 1 from deliveryboys_rider_guard.verification_current c
+       where c.app_user_id = v_row.id and c.auth_user_id <> v_auth_id) then return 'review'; end if;
   return 'recovery';
 end;
 $$;
+revoke all on function public.password_setup_action(text,text) from public, anon, authenticated;
+grant execute on function public.password_setup_action(text,text) to service_role;
+
 create or replace function public.signup_confirmation_identity()
 returns table(auth_user_id uuid, email text)
 language sql stable security definer set search_path = pg_catalog as $$
@@ -359,25 +456,27 @@ language sql stable security definer set search_path = pg_catalog as $$
     where a.id = auth.uid() and a.email_confirmed_at is not null
       and coalesce(auth.jwt()->'amr' @> '[{"method":"email/signup"}]'::jsonb, false);
 $$;
+
+-- Recheck the exact Auth identity, role, email and existing profile binding
+-- after the email link is opened. Recovery never creates or changes a binding.
 create or replace function public.password_setup_identity(p_role text)
-returns table(auth_user_id uuid, email text)
+returns table(auth_user_id uuid, email text, profile_id text)
 language plpgsql stable security definer set search_path = pg_catalog as $$
 declare v_email text;
 begin
   if not deliveryboys_rider_guard.has_password_setup_session() then
-    raise exception 'Use the email confirmation or recovery link to set a password' using errcode = '42501';
+    raise exception 'Account needs review' using errcode = '42501';
   end if;
   select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
   if public.password_setup_action(p_role, v_email) <> 'recovery' then
-    raise exception 'This profile needs review before password setup' using errcode = '42501';
+    raise exception 'Account needs review' using errcode = '42501';
   end if;
-  return query select auth.uid(), v_email;
+  return query select auth.uid(), v_email, u.id from public.users u
+    where u.role = p_role and lower(trim(u.email)) = v_email;
 end;
 $$;
-revoke all on function public.password_setup_action(text,text) from public, anon, authenticated;
 revoke all on function public.signup_confirmation_identity() from public, anon, authenticated;
 revoke all on function public.password_setup_identity(text) from public, anon, authenticated;
-grant execute on function public.password_setup_action(text,text) to anon, authenticated;
 grant execute on function public.signup_confirmation_identity() to authenticated;
 grant execute on function public.password_setup_identity(text) to authenticated;
 
@@ -583,6 +682,85 @@ revoke all on function deliveryboys_rider_guard.has_verified_email() from public
 revoke all on function deliveryboys_rider_guard.verified_manager() from public, anon, authenticated;
 revoke all on function deliveryboys_rider_guard.verified_rider_id() from public, anon, authenticated;
 
+-- Existing step-1 policies may call these helpers directly. In particular,
+-- linking a profile during recovery must not turn that link into an app
+-- identity, and a recovery token must not satisfy manager checks.
+create or replace function public.my_user_id()
+returns text language sql stable security definer set search_path = pg_catalog as $$
+  select u.id from public.users u where u.auth_user_id = auth.uid()
+    and deliveryboys_rider_guard.has_delivery_session();
+$$;
+create or replace function public.is_manager()
+returns boolean language sql stable security definer set search_path = pg_catalog as $$
+  select coalesce(deliveryboys_rider_guard.verified_manager(), false);
+$$;
+-- The previously deployed signup-name RPC also used confirmed email alone.
+-- Keep its existing signature and eligible rows, but exclude setup sessions.
+create or replace function public.save_signup_name(p_name text)
+returns void language plpgsql security definer set search_path = pg_catalog as $$
+declare v_name text := trim(p_name);
+begin
+  if not deliveryboys_rider_guard.has_delivery_session() then
+    raise exception 'Verified sign-in required' using errcode = '42501';
+  end if;
+  if v_name is null or length(v_name) not between 1 and 120 then
+    raise exception 'Name must be between 1 and 120 characters' using errcode = '22023';
+  end if;
+  update public.users u set name = v_name where u.auth_user_id = auth.uid()
+    and (u.role = 'customer' or (u.role = 'rider' and u.status = 'pending'));
+  if not found then raise exception 'Eligible linked profile required' using errcode = '42501'; end if;
+end;
+$$;
+revoke all on function public.save_signup_name(text) from public, anon, authenticated;
+grant execute on function public.save_signup_name(text) to authenticated;
+
+-- The old step-1 function could bind an unlinked profile merely by email.
+-- This compatibility entry point may read an already-trusted link only; it
+-- never creates or binds a manager or delivery profile.
+create or replace function public.link_auth_user()
+returns table(result text, user_id text) language plpgsql security definer set search_path = pg_catalog as $$
+declare v_email text; v_id text; v_role text; v_count bigint;
+begin
+  if not deliveryboys_rider_guard.has_delivery_session() then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
+  select lower(trim(a.email)) into v_email from auth.users a where a.id = auth.uid();
+  if v_email = 'support.deliveryboysgh@gmail.com' then
+    if not deliveryboys_rider_guard.verified_manager() then raise exception 'Account needs review' using errcode = '42501'; end if;
+    select count(*) into v_count from public.users u where u.role = 'manager' and lower(trim(u.email)) = v_email;
+    if v_count <> 1 then raise exception 'Account needs review' using errcode = '42501'; end if;
+    select u.id into v_id from public.users u where u.role = 'manager' and lower(trim(u.email)) = v_email for update;
+    if not exists(select 1 from public.users u where u.id = v_id and u.auth_user_id = auth.uid())
+       or exists(select 1 from public.users u where u.id <> v_id and u.auth_user_id = auth.uid()) then
+      raise exception 'Account needs review' using errcode = '42501';
+    end if;
+    return query select 'linked'::text, v_id; return;
+  end if;
+  select count(*), min(u.id) into v_count, v_id from public.users u
+    left join deliveryboys_rider_guard.profile_bindings b on b.app_user_id = u.id
+    where u.role in ('customer','rider') and lower(trim(u.email)) = v_email and u.onboarding_completed
+      and (u.auth_user_id = auth.uid() or (b.auth_user_id = auth.uid() and b.app_role = u.role and b.completed_at is not null))
+      and (u.auth_user_id is null or u.auth_user_id = auth.uid())
+      and (b.auth_user_id is null or b.auth_user_id = auth.uid())
+      and not exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = u.id);
+  if v_count <> 1 then raise exception 'Account needs review' using errcode = '42501'; end if;
+  select u.role into v_role from public.users u where u.id = v_id;
+  if exists(select 1 from public.users u where u.id <> v_id and u.role = v_role and
+       (lower(trim(u.email)) = v_email or u.auth_user_id = auth.uid()))
+     or exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l
+       where l.app_user_id <> v_id and l.app_role = v_role and l.initial_email = v_email)
+     or exists(select 1 from deliveryboys_rider_guard.profile_bindings b
+       where b.app_user_id <> v_id and b.app_role = v_role and b.auth_user_id = auth.uid())
+     or exists(select 1 from deliveryboys_rider_guard.verification_current c
+       where c.app_user_id = v_id and c.auth_user_id <> auth.uid()) then
+    raise exception 'Account needs review' using errcode = '42501';
+  end if;
+  return query select 'linked'::text, v_id;
+end;
+$$;
+revoke all on function public.link_auth_user() from public, anon, authenticated;
+grant execute on function public.link_auth_user() to authenticated;
+
 -- The user trigger is intentionally invoker-security so its owner checks for
 -- the narrow registration/transition exceptions remain meaningful. This
 -- definer wrapper gives it only a boolean, without granting clients access to
@@ -696,11 +874,11 @@ returns table(app_user_id text, app_role text) language sql stable security defi
     where u.auth_user_id = auth.uid() and u.role = 'manager' and deliveryboys_rider_guard.verified_manager();
 $$;
 
--- Dashboard login resolves exactly one existing support manager profile after
--- verifying the session. It never creates or links a profile, never chooses
--- among duplicates, and will not open a row linked to a different Auth user.
--- An unlinked row is permitted because the support Auth email itself, not the
--- mutable public profile email, establishes manager authority.
+-- Dashboard login resolves exactly one already-linked support manager profile
+-- after verifying the session. It never creates or links a profile, chooses
+-- among duplicates, or opens an unlinked/held or differently linked row.
+-- The support Auth email establishes manager authority independently; it
+-- does not prove ownership of an unlinked application profile.
 create or replace function public.my_manager_identity()
 returns table(app_user_id text, auth_user_id uuid) language sql stable security definer set search_path = pg_catalog as $$
   with candidates as (
@@ -711,7 +889,8 @@ returns table(app_user_id text, auth_user_id uuid) language sql stable security 
     where deliveryboys_rider_guard.verified_manager()
       and (select count(*) from candidates) = 1
       and c.onboarding_completed
-      and (c.auth_user_id is null or c.auth_user_id = auth.uid());
+      and c.auth_user_id = auth.uid()
+      and not exists(select 1 from deliveryboys_rider_guard.legacy_profile_emails l where l.app_user_id = c.id);
 $$;
 
 -- This RPC intentionally serves only the small, separately chosen public-facing

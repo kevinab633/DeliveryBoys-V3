@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEmailPasswordAuth, requestPasswordSetup, setPasswordFromEmailLink } from '../src/lib/emailPasswordAuth.ts';
+import { createHash } from 'node:crypto';
+import { createEmailPasswordAuth, exchangePasswordSetupLink, requestPasswordSetup, setPasswordFromEmailLink } from '../src/lib/emailPasswordAuth.ts';
+
+const setupIdentity = { authUserId: 'auth-1', profileId: 'profile-1', email: 'rider@example.test' };
 
 test('email auth does not accept or send an application role', async () => {
   const calls = [];
@@ -51,61 +54,103 @@ test('signup refuses and ends an autoconfirmed session', async () => {
   assert.deepEqual(calls, [{ scope: 'local' }]);
 });
 
-test('legacy profiles without Auth get an email confirmation link without a browser-chosen password', async () => {
+function mockStorage() {
+  const values = new Map();
+  return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) };
+}
+
+test('setup uses a generic server endpoint, not an anonymous account lookup or browser-selected Auth password', async () => {
+  const oldFetch = globalThis.fetch; const oldStorage = globalThis.localStorage;
+  const storage = mockStorage(); globalThis.localStorage = storage;
   const calls = [];
-  const client = {
-    rpc: async (...args) => { calls.push(['rpc', ...args]); return { data: 'signup', error: null }; },
-    auth: {
-      async signInWithOtp(args) { calls.push(['link', args]); return { data: {}, error: null }; },
-      async signUp() { throw new Error('Browser must not choose a temporary password'); },
-      async resetPasswordForEmail() { throw new Error('unexpected recovery'); },
-    },
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]);
+    return { ok: true, async json() { return { message: 'If an eligible profile exists, check your inbox.' }; } };
   };
-  await requestPasswordSetup(client, ' Rider@Example.test ', 'rider', 'https://example.test/auth/set-password?role=rider');
-  assert.deepEqual(calls, [
-    ['rpc', 'password_setup_action', { p_role: 'rider', p_email: 'rider@example.test' }],
-    ['link', { email: 'rider@example.test', options: { shouldCreateUser: true, emailRedirectTo: 'https://example.test/auth/set-password?role=rider' } }],
-  ]);
-  assert.equal(calls[1][1].phone, undefined);
-  assert.equal(calls[1][1].password, undefined);
+  try {
+    await requestPasswordSetup(' Rider@Example.test ', 'rider');
+    const [url, body] = calls[0];
+    assert.equal(url, '/api/password-setup');
+    assert.deepEqual(Object.keys(body).sort(), ['action','challenge','email','flow','role']);
+    assert.equal(body.email, 'rider@example.test'); assert.equal(body.role, 'rider');
+    assert.match(body.challenge, /^[A-Za-z0-9_-]{43}$/);
+    const saved = JSON.parse(storage.getItem('deliveryboys-password-setup:' + body.flow));
+    assert.equal(createHash('sha256').update(saved.verifier).digest('base64url'), body.challenge);
+    assert.notEqual(saved.verifier, body.challenge);
+    assert.equal(body.password, undefined); assert.equal(body.phone, undefined);
+    await requestPasswordSetup('support.deliveryboysgh@gmail.com', 'customer'); // same generic result, no lookup
+    assert.equal(calls.length, 2);
+  } finally { globalThis.fetch = oldFetch; globalThis.localStorage = oldStorage; }
 });
 
-test('existing Auth accounts use recovery and missing profiles produce a generic no-op', async () => {
-  let action = 'recovery'; const calls = [];
-  const client = {
-    rpc: async () => ({ data: action, error: null }),
-    auth: {
-      async signInWithOtp(args) { calls.push(['link', args]); return { data: {}, error: null }; },
-      async resetPasswordForEmail(...args) { calls.push(['reset', ...args]); return { data: {}, error: null }; },
-    },
+test('same-browser PKCE exchange consumes the stored verifier, and replay or expiry fails', async () => {
+  const oldFetch = globalThis.fetch; const oldStorage = globalThis.localStorage;
+  const storage = mockStorage(); globalThis.localStorage = storage;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body); calls.push(body);
+    return { ok: true, async json() { return body.action === 'request' ? { message: 'Generic' } : { access_token: 'access', refresh_token: 'refresh' }; } };
   };
-  await requestPasswordSetup(client, 'rider@example.test', 'rider', 'https://example.test/reset');
-  assert.deepEqual(calls, [['reset', 'rider@example.test', { redirectTo: 'https://example.test/reset' }]]);
-  calls.length = 0; action = 'unavailable';
-  await requestPasswordSetup(client, 'rider@example.test', 'rider', 'https://example.test/reset');
-  assert.deepEqual(calls, []);
-  action = 'signup';
-  await requestPasswordSetup(client, 'rider@example.test', 'rider', 'https://example.test/reset');
-  assert.equal(calls[0][0], 'link');
-  await assert.rejects(requestPasswordSetup(client, 'support.deliveryboysgh@gmail.com', 'customer', 'https://example.test/reset'), /manager sign-in/);
+  const sessions = [];
+  const client = { auth: { async setSession(tokens) { sessions.push(tokens); return { error: null }; } } };
+  try {
+    await requestPasswordSetup('rider@example.test', 'rider');
+    const request = calls[0];
+    await exchangePasswordSetupLink(client, 'rider', request.flow, 'auth-code');
+    assert.equal(calls[1].action, 'exchange'); assert.equal(calls[1].ticket, undefined);
+    assert.equal(createHash('sha256').update(calls[1].verifier).digest('base64url'), request.challenge);
+    assert.deepEqual(sessions, [{ access_token: 'access', refresh_token: 'refresh' }]);
+    await assert.rejects(exchangePasswordSetupLink(client, 'rider', request.flow, 'auth-code'), /could not be verified/);
+    await requestPasswordSetup('rider@example.test', 'rider');
+    const next = calls[2]; const key = 'deliveryboys-password-setup:' + next.flow;
+    storage.setItem(key, JSON.stringify({ ...JSON.parse(storage.getItem(key)), expires: 0 }));
+    await assert.rejects(exchangePasswordSetupLink(client, 'rider', next.flow, 'auth-code'), /could not be verified/);
+    assert.equal(sessions.length, 1);
+  } finally { globalThis.fetch = oldFetch; globalThis.localStorage = oldStorage; }
 });
 
-test('password setup rechecks the verified link identity, updates the password, then ends the temporary session', async () => {
+test('password setup checks the link identity, then saves and ends the temporary recovery session', async () => {
   const calls = [];
   const user = { id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes' };
   const client = {
-    rpc: async (...args) => { calls.push(['rpc', ...args]); return { data: [{ auth_user_id: 'auth-1', email: user.email }], error: null }; },
+    rpc: async (...args) => { calls.push(['rpc', ...args]); return { data: [{ auth_user_id: 'auth-1', email: user.email, profile_id: 'profile-1' }], error: null }; },
     auth: {
       async getUser() { calls.push(['getUser']); return { data: { user }, error: null }; },
       async updateUser(data) { calls.push(['updateUser', data]); return { error: null }; },
       async signOut(data) { calls.push(['signOut', data]); return { error: null }; },
     },
   };
-  await setPasswordFromEmailLink(client, 'rider', 'long-password');
+  await setPasswordFromEmailLink(client, 'rider', 'long-password', setupIdentity);
   assert.deepEqual(calls, [
     ['getUser'], ['rpc', 'password_setup_identity', { p_role: 'rider' }], ['getUser'],
     ['updateUser', { password: 'long-password' }], ['signOut', { scope: 'local' }],
   ]);
+});
+
+test('a failed update keeps the existing binding and a retry rechecks the same role and login', async () => {
+  const calls = [];
+  const user = { id: 'auth-1', email: 'rider@example.test', email_confirmed_at: 'yes' };
+  let failUpdate = true;
+  const client = {
+    rpc: async (name, args) => {
+      calls.push(['rpc', name, args]);
+      return { data: [{ auth_user_id: user.id, email: user.email, profile_id: 'profile-1' }], error: null };
+    },
+    auth: {
+      async getUser() { calls.push(['getUser']); return { data: { user }, error: null }; },
+      async updateUser(args) { calls.push(['updateUser', args]); return { error: failUpdate ? new Error('temporary') : null }; },
+      async signOut(args) { calls.push(['signOut', args]); return { error: null }; },
+    },
+  };
+  await assert.rejects(setPasswordFromEmailLink(client, 'rider', 'new-password', setupIdentity), /Request another recovery link/);
+  assert.deepEqual(calls.map(c => c[0] === 'rpc' ? c[1] : c[0]),
+    ['getUser','password_setup_identity','getUser','updateUser','signOut']);
+  failUpdate = false; calls.length = 0;
+  await setPasswordFromEmailLink(client, 'rider', 'new-password', setupIdentity);
+  assert.deepEqual(calls.map(c => c[0] === 'rpc' ? c[1] : c[0]),
+    ['getUser','password_setup_identity','getUser','updateUser','signOut']);
+  assert.deepEqual(calls.find(c => c[0] === 'rpc')[2], { p_role: 'rider' });
+  assert.equal(calls.some(c => c[1] === 'claim_legacy_profile' || c[1] === 'link_auth_user'), false);
 });
 
 test('an unverified, mismatched, denied or changed link session never updates a password', async () => {
@@ -113,16 +158,16 @@ test('an unverified, mismatched, denied or changed link session never updates a 
   let mode = 'denied'; let reads = 0; const calls = [];
   const client = {
     rpc: async () => mode === 'denied' ? { data: null, error: { code: '42501' } }
-      : { data: [{ auth_user_id: mode === 'mismatch' ? 'other' : user.id, email: user.email }], error: null },
+      : { data: [{ auth_user_id: mode === 'mismatch' ? 'other' : user.id, email: user.email, profile_id: mode === 'profile' ? 'other-profile' : 'profile-1' }], error: null },
     auth: {
       async getUser() { reads++; return { data: { user: mode === 'changed' && reads > 1 ? { ...user, id: 'other' } : user }, error: null }; },
       async updateUser() { calls.push('updated'); return { error: null }; },
       async signOut() { calls.push('out'); return { error: null }; },
     },
   };
-  for (mode of ['denied', 'mismatch', 'changed']) {
+  for (mode of ['denied', 'mismatch', 'profile', 'changed']) {
     reads = 0;
-    await assert.rejects(setPasswordFromEmailLink(client, 'rider', 'long-password'), /could not be verified|sign-in changed/);
+    await assert.rejects(setPasswordFromEmailLink(client, 'rider', 'long-password', setupIdentity), /could not be verified|sign-in changed/);
   }
   assert.deepEqual(calls, []);
 });

@@ -25,7 +25,9 @@ export async function finishGoogleSignIn(
     const { data, error } = await client.auth.getUser();
     const user = data.user;
     if (error || !user?.email || !user.email_confirmed_at) {
-      throw new Error('Google sign-in did not complete. Please try again.');
+      // A Google Auth session alone never proves an unlinked profile. Do not
+      // guess whether a profile exists.
+      throw new Error('Account needs review. Please contact support.');
     }
 
     if (role === 'manager') {
@@ -37,7 +39,7 @@ export async function finishGoogleSignIn(
     const operation = role === 'rider' ? 'begin_google_rider_onboarding' : 'begin_google_customer_onboarding';
     const { data: result, error: rpcError } = await client.rpc(operation, {});
     if (rpcError) {
-      if (rpcError.code === '42501') throw new Error('This Google account cannot be used for this role. Please contact support.');
+      if (rpcError.code === '42501') throw new Error('Account needs review. Please contact support.');
       throw new Error('Google account setup is temporarily unavailable. Please try again.');
     }
     const profile = Array.isArray(result) && result.length === 1 ? result[0] : null;

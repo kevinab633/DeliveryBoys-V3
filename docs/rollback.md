@@ -1,5 +1,10 @@
 # Rollback SQL — draft, not applied
 
+**No rollback, live SQL or data deletion is approved.** Historical examples
+below are retained for reference only, including an old manager-row `DELETE`;
+do not execute them under the current no-deletes instruction. The PR #8
+proposal at the end retains its profile quarantine.
+
 `supabase/drafts/20261130_identity_policy_draft.sql` is **not ready for deployment**. The following reverses its policy/function changes only, assuming the verified live policy inventory has not otherwise changed. It intentionally restores public access and is **insecure**; use only in a controlled rollback window with the matching older app. It does not restore any data and does not undo the separate identity foundation. Review grants, dependencies, and current policies immediately before any use.
 
 ```sql
@@ -52,16 +57,16 @@ token. The provider in account metadata alone does not establish that the
 current session used Google: a linked account may also have a password session.
 Step 3 must strengthen this with a server-verified session authentication
 method, and test Google and password sessions for the same linked account.
-The unapplied PR #8 guard uses a separate support-account AMR check; it does
-not replace `public.is_manager()` or fix the provider-specific AMR limitation
-noted in the handoff. Do not treat the current function or UI as complete
-authorization enforcement.
+The unapplied PR #8 migration replaces `public.is_manager()` with the
+support-account AMR check and gates `my_user_id()` on a delivery session, but
+it cannot fix the provider-specific AMR limitation noted in the handoff. Do
+not treat either the current function or the UI as complete authorization.
 
-## Owner manager row rollback (only the specifically created row)
+## Historical owner manager row rollback (not authorized)
 
-This deletes the inserted manager row. Before execution confirm it has no
-new dependencies or information that must be retained. It does not affect the
-existing customer or rider rows.
+The old example below deletes the inserted manager row. The current instruction
+prohibits deletes, so it must not be run. It is retained only as historical
+handoff context, not as a proposed action.
 
 ```sql
 delete from public.users where id = md5('deliveryboys-owner-manager-step2-20261201');
@@ -161,14 +166,21 @@ drop function if exists public.save_signup_name(text);
 `supabase/migrations/20261130000300_rider_server_guard.sql` has **not** been
 applied by this PR. Before any owner-approved deployment or rollback, verify
 that these function/trigger names are still the ones installed by this
-migration and that no later release depends on them. The existing users/orders
-policies, `public.is_manager()`, `auth_user_id` link guard and user/order data
-are left untouched. The additive `onboarding_completed` and `selfie_url`
-columns, private profile bindings/verification tables and the private bucket and its
-objects are retained. The previous step-2 function definition is restored. The
-new delivery identity and password-setup RPCs are removed; retained bindings and
-newly created Auth accounts/passwords are not undone. Plan the identity recovery
-and matching client rollout separately.
+migration and that no later release depends on them. Existing users/orders
+policies, the `auth_user_id` link guard, and user/order data are left untouched.
+The additive `onboarding_completed` and `selfie_url` columns, private tables,
+Auth accounts and private bucket/objects are retained. The previous step-2
+function definition is restored. Delivery identity and setup RPCs are removed;
+Auth accounts/passwords and established bindings are not undone.
+The strengthened `is_manager`, `my_user_id`, `link_auth_user` and
+`save_signup_name`, their session helpers, the private hold inventory and the
+public-profile/private-binding hold triggers remain as a **profile quarantine**.
+They prevent automatic binding of the held profiles after rollback; they do not
+prevent Supabase Auth account creation or automatic provider linking. This is
+not a complete application rollback. The restored step-2 function accepts a
+confirmed-email session without checking its method, so it must not be used as
+proof that recovery sessions are isolated. Plan identity recovery and a
+matching client rollout separately.
 
 The rollback **quarantines** the retained bucket using a restrictive policy,
 even if some unrelated storage policy allows broad access. It retains the three
@@ -261,12 +273,11 @@ begin
 end;
 $$;
 drop function if exists deliveryboys_rider_guard.verified_rider_id();
-drop function if exists deliveryboys_rider_guard.verified_manager();
 drop function if exists deliveryboys_rider_guard.resolve_existing_profile(text);
-drop function if exists deliveryboys_rider_guard.has_delivery_session();
 drop function if exists deliveryboys_rider_guard.has_password_setup_session();
-drop function if exists deliveryboys_rider_guard.has_google_session();
-drop function if exists deliveryboys_rider_guard.has_password_session();
-drop function if exists deliveryboys_rider_guard.has_verified_email();
+-- Keep verified_manager, has_delivery_session, has_google_session,
+-- has_password_session and has_verified_email for the retained step-1
+-- compatibility helpers. Keep the held-profile and held-binding triggers and
+-- the private hold/binding tables. This proposal creates no Auth triggers.
 commit;
 ```
