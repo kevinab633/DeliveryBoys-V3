@@ -1,8 +1,12 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { User, RiderProfile, UserRole, RiderStatus, VehicleType } from '../lib/types';
-import { generateId, generateOTP, nameFromEmail } from '../lib/utils';
+import { User, RiderProfile, VehicleType } from '../lib/types';
+import { createEmailPasswordAuth, deliveryEmail, type DeliveryRole } from '../lib/emailPasswordAuth';
+import { resolveDeliveryIdentity } from '../lib/deliveryIdentity';
 import { usersApi } from '../lib/usersApi';
+import { isApprovedRider } from '../lib/riderAccess';
+import { MANAGER_EMAIL, resolveManagerIdentity, signInManagerWithPassword } from '../lib/managerAuth';
+import type { VerificationFiles } from '../lib/riderVerification';
 import supabase from '../lib/supabase';
 import { useThemeStore } from './themeStore';
 
@@ -10,33 +14,36 @@ interface AuthStore {
   user: User | RiderProfile | null;
   allUsers: (User | RiderProfile)[];
   usersLoaded: boolean;
-  otpPending: { contact: string; otp: string; role: UserRole; method: 'email' | 'phone' } | null;
   /** Fetches every account from Supabase and merges it into allUsers —
    *  call this once on app startup, same pattern as orderStore's init(). */
   loadUsers: () => Promise<void>;
-  login: (emailOrPhone: string, role: UserRole) => string; // returns OTP
-  verifyOTP: (code: string) => boolean;
-  signup: (data: { name: string; email?: string; phone?: string; role: UserRole }) => string;
-  signupRider: (data: { name: string; email?: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => string;
-  // ── Direct auth (OTP removed for now — will be re-added later) ──────
-  // These sign the user in immediately with no verification step.
-  /** Returns false when no account matches; nothing is created then. */
-  loginDirect: (emailOrPhone: string, role: UserRole) => Promise<boolean>;
-  signupDirect: (data: { name: string; email?: string; phone?: string; role: UserRole }) => Promise<void>;
-  signupRiderDirect: (data: { name: string; email?: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
+  /** Re-read the signed-in row; a missing or role-changed row ends that session. */
+  refreshCurrentUser: () => Promise<User | RiderProfile | null>;
+  /** Only a server-verified email/password or Google identity can open a profile. */
+  openVerifiedProfile: (role: DeliveryRole, expectedProfileId?: string) => Promise<boolean>;
+  loginWithPassword: (email: string, password: string, role: DeliveryRole) => Promise<boolean>;
+  /** Open only the server-confirmed support manager, never a contact lookup. */
+  openManagerSession: () => Promise<void>;
+  loginManagerWithPassword: (email: string, password: string) => Promise<void>;
+  completeEmailCustomer: (data: { name: string; email: string; phone?: string }) => Promise<void>;
+  completeEmailRider: (data: { name: string; email: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
+  signupGoogleCustomer: (data: { name: string; phone?: string }) => Promise<void>;
+  signupGoogleRider: (data: { name: string; phone?: string; vehicleType: VehicleType; vehiclePlate: string; nationalIdUrl: string; photoUrl: string }) => Promise<void>;
+  /** Clear an app session without ending the OAuth session being checked. */
+  clearAppSession: () => void;
   logout: () => void;
   updateProfile: (data: Partial<User>) => void;
-  updateRiderVerification: (data: { nationalIdUrl?: string; photoUrl?: string; selfieUrl?: string }) => Promise<void>;
+  updateRiderVerification: (files: VerificationFiles) => Promise<void>;
   addContact: (type: 'email' | 'phone', value: string) => void;
   // Manager actions
-  approveRider: (riderId: string) => void;
-  rejectRider: (riderId: string) => void;
-  suspendRider: (riderId: string) => void;
+  approveRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
+  rejectRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
+  suspendRider: (riderId: string, reviewed?: { photoUrl?: string }) => Promise<void>;
   getRiders: () => RiderProfile[];
   getCustomers: () => User[];
   updateRiderLocation: (lat: number, lng: number) => void;
   persistRiderLocation: (lat: number, lng: number) => void;
-  setRiderAvailability: (status: 'online' | 'offline' | 'busy') => void;
+  setRiderAvailability: (status: 'online' | 'offline' | 'busy') => Promise<boolean>;
   recordDelivery: (riderId: string, earnedAmount: number) => void;
   /** Rider reports they have paid the commission shown. */
   requestCommissionPayment: (amount: number) => void;
@@ -66,11 +73,126 @@ const DEMO_RIDERS: RiderProfile[] = [
   { id: 'rider-004', name: 'Yaa Asantewaa', email: 'yaa@test.com', role: 'rider', vehicleType: 'van', vehiclePlate: 'GT-5678-23', status: 'pending', availability: 'offline', totalDeliveries: 0, rating: 0, earnings: 0, createdAt: Date.now() - 86400000, verified: true, nationalIdUrl: '/images/logo.jpeg', photoUrl: '/images/logo.jpeg' },
 ];
 
+// Prevent an older async sign-in/refresh from reviving a replaced session.
+let authGeneration = 0;
+// Different Auth sessions can have the same user id and email (for example a
+// password session replaced by a recovery link). Track Auth events separately
+// from app-session generations, even while no app profile is installed.
+let authSessionRevision = 0;
+let lastAuthEvent: { event: string; accessToken: string | null } | null = null;
+export function noteAuthSessionChange(event = '', session?: { access_token: string } | null) {
+  authSessionRevision++;
+  lastAuthEvent = { event, accessToken: session?.access_token || null };
+}
+
+// setSession may make a network request before saving. Permit its own single
+// Auth event, but do not open a profile if another session event occurred
+// while the installation was in flight.
+function confirmPasswordInstall(generation: number, revision: number, accessToken: string) {
+  const ownEvent = authSessionRevision === revision + 1 && lastAuthEvent?.accessToken === accessToken &&
+    (lastAuthEvent.event === 'SIGNED_IN' || lastAuthEvent.event === 'TOKEN_REFRESHED');
+  if (generation !== authGeneration || (authSessionRevision !== revision && !ownEvent)) {
+    throw new Error('Your session changed. Please sign in again.');
+  }
+}
+
+async function readDeliveryProfile(role: DeliveryRole, generation: number, sessionRevision: number, expectedProfileId?: string): Promise<User | RiderProfile | null> {
+  const identity = await resolveDeliveryIdentity(supabase, role);
+  if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in again.');
+  if (!identity || (expectedProfileId && identity.profileId !== expectedProfileId)) return null;
+  if (identity.needsOnboarding) throw new Error('Finish Google onboarding before signing in to this account.');
+  const profile = await usersApi.fetchById(identity.profileId);
+  const last = await supabase.auth.getUser();
+  if (last.error || last.data.user?.id !== identity.authUserId || !last.data.user.email_confirmed_at ||
+      last.data.user.email?.trim().toLowerCase() !== identity.email) throw new Error('Your sign-in changed. Please try again.');
+  if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in again.');
+  if (!profile || profile.id !== identity.profileId || profile.role !== role || profile.onboardingComplete === false ||
+      profile.email?.trim().toLowerCase() !== identity.email) return null;
+  return profile;
+}
+
+function saveDeliveryProfile(profile: User | RiderProfile, generation: number, sessionRevision: number) {
+  if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in again.');
+  useAuthStore.setState(s => ({ user: profile, allUsers: [...s.allUsers.filter(u => u.id !== profile.id), profile] }));
+}
+
+async function openManagerProfile(generation: number, sessionRevision: number) {
+  const identity = await resolveManagerIdentity(supabase);
+  const profile = await usersApi.fetchById(identity.appUserId);
+  const last = await supabase.auth.getUser();
+  if (last.error || last.data.user?.id !== identity.authUserId || !last.data.user.email_confirmed_at ||
+      last.data.user.email?.trim().toLowerCase() !== MANAGER_EMAIL) throw new Error('Your sign-in changed. Please try again.');
+  if (!profile || profile.role !== 'manager' || profile.onboardingComplete === false ||
+      profile.email?.trim().toLowerCase() !== MANAGER_EMAIL) {
+    throw new Error('Manager profile could not be confirmed. Ask an administrator to review it.');
+  }
+  if (authGeneration !== generation || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in again.');
+  useAuthStore.setState(s => ({
+    user: profile, allUsers: [...s.allUsers.filter(u => u.id !== profile.id), profile],
+  }));
+}
+
+async function managerSignInAttempt(passwordCredentials?: { email: string; password: string }) {
+  // Reject the wrong address before ending an existing app/Auth session.
+  if (passwordCredentials && passwordCredentials.email.trim().toLowerCase() !== MANAGER_EMAIL) {
+    throw new Error(`Manager access requires a verified sign-in for ${MANAGER_EMAIL}.`);
+  }
+  if (passwordCredentials && !passwordCredentials.password) throw new Error('Enter your manager account password.');
+  const generation = ++authGeneration;
+  let attemptRevision = authSessionRevision;
+  useAuthStore.setState({ user: null });
+  try {
+    if (passwordCredentials) {
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) throw error;
+      attemptRevision = authSessionRevision;
+      if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
+      await signInManagerWithPassword(supabase, passwordCredentials.email, passwordCredentials.password, () => {
+        if (authGeneration !== generation || authSessionRevision !== attemptRevision) throw new Error('Your session changed. Please sign in again.');
+      }, token => confirmPasswordInstall(generation, attemptRevision, token));
+      attemptRevision = authSessionRevision;
+    }
+    if (authGeneration !== generation) throw new Error('Your session changed. Please sign in again.');
+    await openManagerProfile(generation, attemptRevision);
+  } catch (err) {
+    // A failed or unauthorized manager attempt must not leave its Auth session
+    // available for a later manager action. Do not clear a newer app session.
+    if (authGeneration === generation) {
+      useAuthStore.setState({ user: null });
+      // A newer Auth session belongs to a different attempt; don't sign it out.
+      if (attemptRevision === authSessionRevision) {
+        try {
+          const { error } = await supabase.auth.signOut({ scope: 'local' });
+          if (error) throw error;
+        } catch {
+          throw new Error('Could not end the unsuccessful manager session. Please try again.');
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+async function saveRiderReview(riderId: string, decision: 'approved' | 'rejected' | 'suspended', snapshot?: { photoUrl?: string }) {
+  const state = useAuthStore.getState();
+  const manager = state.user;
+  const generation = authGeneration;
+  if (!manager || manager.role !== 'manager') throw new Error('Manager sign-in is required.');
+  const reviewed = state.allUsers.find((user): user is RiderProfile => user.id === riderId && user.role === 'rider');
+  if (!reviewed) throw new Error('Refresh the rider before saving a review.');
+  // Use the revision captured by the rendered view, not a newer store value
+  // that may have arrived between the click and this call.
+  const saved = await usersApi.reviewRider(riderId, decision, snapshot ? snapshot.photoUrl : reviewed.photoUrl);
+  if (authGeneration !== generation || useAuthStore.getState().user?.id !== manager.id) {
+    throw new Error('The review was saved, but your session changed. Sign in and refresh the rider.');
+  }
+  useAuthStore.setState(s => ({ allUsers: [...s.allUsers.filter(u => u.id !== saved.id), saved] }));
+}
+
 export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
   user: null,
   allUsers: [DEFAULT_MANAGER, ...DEMO_RIDERS],
   usersLoaded: false,
-  otpPending: null,
 
   // Merges real Supabase accounts into local state on startup. The demo
   // riders/manager seeded above stay as an offline fallback — merged, not
@@ -91,238 +213,192 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
       const refreshedSelf = s.user ? remoteUsers.find(u => u.id === s.user!.id) : undefined;
       return {
         allUsers: mergedUsers,
-        user: refreshedSelf || s.user,
+        user: refreshedSelf ? (refreshedSelf.role === s.user?.role && refreshedSelf.onboardingComplete !== false ? refreshedSelf : null) : s.user,
         usersLoaded: true,
       };
     });
   },
 
-  login: (emailOrPhone, role) => {
-    const otp = generateOTP();
-    const method = emailOrPhone.includes('@') ? 'email' : 'phone';
-    set({ otpPending: { contact: emailOrPhone, otp, role, method } });
-    console.log(`[OTP] ${method}: ${otp} for ${emailOrPhone}`);
-    return otp;
-  },
-
-  verifyOTP: (code) => {
-    const { otpPending, allUsers } = get();
-    if (!otpPending || otpPending.otp !== code) return false;
-    // Find or create user
-    let user = allUsers.find(u => {
-      if (otpPending.method === 'email') return u.email === otpPending.contact && u.role === otpPending.role;
-      return u.phone === otpPending.contact && u.role === otpPending.role;
-    });
-    if (!user) {
-      // Auto-create for login attempt
-      user = {
-        id: generateId(),
-        name: otpPending.contact.split('@')[0] || 'User',
-        [otpPending.method]: otpPending.contact,
-        role: otpPending.role,
-        createdAt: Date.now(),
-        verified: true,
-      } as User;
-      set({ allUsers: [...allUsers, user] });
-    }
-    set({ user, otpPending: null });
-    return true;
-  },
-
-  // ── Direct auth (OTP removed for now — will be re-added later) ──────
-  // Find-or-create by contact and sign in immediately, no code step.
-  // Checks Supabase first (so an account created on another device is
-  // found), falling back to local allUsers, then creates fresh if neither
-  // has it — same shape as before, just DB-backed now.
-  loginDirect: async (emailOrPhone, role) => {
-    const method = emailOrPhone.includes('@') ? 'email' : 'phone';
-    // Check Supabase FIRST, not local allUsers: local state may still be the
-    // demo seed if loadUsers() has not finished yet.
-    let user = await usersApi.findByContact(emailOrPhone, method, role) || undefined;
-    if (!user) {
-      user = get().allUsers.find(u => {
-        if (method === 'email') return u.email === emailOrPhone && u.role === role;
-        return u.phone === emailOrPhone && u.role === role;
-      });
-    }
-    // No account: nothing is created here. The sign-in page tells the person
-    // there is no account and offers Sign Up.
-    if (!user) return false;
-
-    if (!get().allUsers.some(u => u.id === user!.id)) {
-      set(s => ({ allUsers: [...s.allUsers, user!] }));
-    }
-    // Name comes from the email until the user edits it: a blank name or the
-    // raw email prefix is replaced with a readable name. Typed names are kept.
-    if (user.email && (!user.name || user.name.toLowerCase() === user.email.split('@')[0].toLowerCase())) {
-      const derived = nameFromEmail(user.email);
-      if (derived) {
-        user = { ...user, name: derived };
-        void usersApi.upsert(user);
+  refreshCurrentUser: async () => {
+    const current = get().user;
+    const generation = authGeneration;
+    const sessionRevision = authSessionRevision;
+    if (!current) return null;
+    let profile: User | RiderProfile | null;
+    try {
+      if (current.role === 'manager') {
+        const identity = await resolveManagerIdentity(supabase);
+        profile = identity.appUserId === current.id ? await usersApi.fetchById(current.id) : null;
+        const last = await supabase.auth.getUser();
+        if (last.error || last.data.user?.id !== identity.authUserId || !last.data.user.email_confirmed_at ||
+            last.data.user.email?.trim().toLowerCase() !== MANAGER_EMAIL) throw new Error('Your sign-in changed.');
+        if (profile && (profile.role !== 'manager' || profile.onboardingComplete === false ||
+            profile.email?.trim().toLowerCase() !== MANAGER_EMAIL)) profile = null;
+      } else {
+        profile = await readDeliveryProfile(current.role, generation, sessionRevision, current.id);
       }
+    } catch (err) {
+      if (authGeneration === generation && get().user?.id === current.id && get().user?.role === current.role) set({ user: null });
+      throw err;
     }
-    set({ user, otpPending: null });
+    // Do not resurrect a logged-out/replaced session after an async request.
+    if (authGeneration !== generation || sessionRevision !== authSessionRevision || get().user?.id !== current.id) return null;
+    if (!profile) {
+      set({ user: null });
+      return null;
+    }
+    set(s => ({ user: profile, allUsers: [...s.allUsers.filter(u => u.id !== profile!.id), profile!] }));
+    return profile;
+  },
+
+  openVerifiedProfile: async (role, expectedProfileId) => {
+    const generation = ++authGeneration;
+    const sessionRevision = authSessionRevision;
+    set({ user: null });
+    const profile = await readDeliveryProfile(role, generation, sessionRevision, expectedProfileId);
+    if (!profile) return false;
+    saveDeliveryProfile(profile, generation, sessionRevision);
     return true;
   },
 
-  signupDirect: async (data) => {
-    const newUser: User = {
-      id: generateId(),
-      name: data.name,
-      email: data.email,
-      phone: data.phone,
-      role: data.role,
-      createdAt: Date.now(),
-      verified: true,
-    };
-    set(s => ({ allUsers: [...s.allUsers, newUser], user: newUser, otpPending: null }));
-    await usersApi.upsert(newUser);
+  loginWithPassword: async (email, password, role) => {
+    const address = deliveryEmail(email);
+    if (!password) throw new Error('Enter your password.');
+    const generation = ++authGeneration;
+    let attemptRevision = authSessionRevision;
+    set({ user: null });
+    try {
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) throw error;
+      attemptRevision = authSessionRevision;
+      if (generation !== authGeneration) throw new Error('Your session changed. Please try again.');
+      await createEmailPasswordAuth(supabase).signIn(address, password, () => {
+        if (generation !== authGeneration || attemptRevision !== authSessionRevision) throw new Error('Your session changed. Please try again.');
+      }, token => confirmPasswordInstall(generation, attemptRevision, token));
+      attemptRevision = authSessionRevision;
+      if (generation !== authGeneration) throw new Error('Your session changed. Please try again.');
+      const profile = await readDeliveryProfile(role, generation, attemptRevision);
+      // An authenticated account without this role may explicitly complete
+      // sign-up; it does not have an application session in the meantime.
+      if (!profile) return false;
+      saveDeliveryProfile(profile, generation, attemptRevision);
+      return true;
+    } catch (err) {
+      if (generation === authGeneration) {
+        set({ user: null });
+        if (attemptRevision === authSessionRevision) {
+          const { error } = await supabase.auth.signOut({ scope: 'local' });
+          if (error) throw new Error('Could not end the unsuccessful sign-in. Please try again.');
+        }
+      }
+      throw err;
+    }
   },
 
-  signupRiderDirect: async (data) => {
-    const newRider: RiderProfile = {
-      id: generateId(),
-      name: data.name,
-      email: data.email,
-      phone: data.phone,
-      role: 'rider',
-      vehicleType: data.vehicleType,
-      vehiclePlate: data.vehiclePlate,
-      status: 'pending',
-      availability: 'offline',
-      totalDeliveries: 0,
-      rating: 0,
-      earnings: 0,
-      createdAt: Date.now(),
-      verified: true,
-      nationalIdUrl: data.nationalIdUrl,
-      photoUrl: data.photoUrl,
-    };
-    set(s => ({ allUsers: [...s.allUsers, newRider], user: newRider, otpPending: null }));
-    // Riders are typically outdoors in daylight, where light mode is far
-    // easier to read than dark — so default new rider accounts to light
-    // the moment they sign up. This only happens once, here, at account
-    // creation; it doesn't override a rider's own later choice to switch
-    // to dark, and it never touches customer/manager accounts.
+  openManagerSession: () => managerSignInAttempt(),
+  loginManagerWithPassword: (email, password) => managerSignInAttempt({ email, password }),
+
+  completeEmailCustomer: async (data) => {
+    const generation = ++authGeneration;
+    const sessionRevision = authSessionRevision;
+    set({ user: null });
+    const created = await usersApi.registerCustomer(data);
+    if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in to your new account.');
+    const profile = await readDeliveryProfile('customer', generation, sessionRevision, created.id);
+    if (!profile) throw new Error('Your account profile could not be confirmed. Please sign in again.');
+    saveDeliveryProfile(profile, generation, sessionRevision);
+  },
+
+  completeEmailRider: async (data) => {
+    const generation = ++authGeneration;
+    const sessionRevision = authSessionRevision;
+    set({ user: null });
+    const created = await usersApi.registerRider(data);
+    if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in to your new account.');
+    const profile = await readDeliveryProfile('rider', generation, sessionRevision, created.id);
+    if (!profile) throw new Error('Your account profile could not be confirmed. Please sign in again.');
+    saveDeliveryProfile(profile, generation, sessionRevision);
     useThemeStore.getState().setTheme('light');
-    // Awaited (not fire-and-forget) — a rider signing up needs their
-    // account to actually exist in Supabase before they might log in
-    // again from a different phone; a silent background failure here
-    // was creating duplicate accounts per-device instead of one shared one.
-    await usersApi.upsert(newRider);
   },
 
-  signup: (data) => {
-    const otp = generateOTP();
-    const contact = data.email || data.phone || '';
-    const method = data.email ? 'email' : 'phone';
-    const newUser: User = {
-      id: generateId(),
-      name: data.name,
-      email: data.email,
-      phone: data.phone,
-      role: data.role,
-      createdAt: Date.now(),
-      verified: false,
-    };
-    set(s => ({
-      allUsers: [...s.allUsers, newUser],
-      otpPending: { contact, otp, role: data.role, method },
-    }));
-    console.log(`[OTP] ${method}: ${otp} for ${contact}`);
-    return otp;
+  signupGoogleCustomer: async (data) => {
+    const generation = ++authGeneration;
+    const sessionRevision = authSessionRevision;
+    set({ user: null });
+    const created = await usersApi.registerGoogleCustomer(data);
+    if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in to your new account.');
+    const profile = await readDeliveryProfile('customer', generation, sessionRevision, created.id);
+    if (!profile) throw new Error('Your account profile could not be confirmed. Please sign in again.');
+    saveDeliveryProfile(profile, generation, sessionRevision);
   },
 
-  signupRider: (data) => {
-    const otp = generateOTP();
-    const contact = data.email || data.phone || '';
-    const method = data.email ? 'email' : 'phone';
-    const newRider: RiderProfile = {
-      id: generateId(),
-      name: data.name,
-      email: data.email,
-      phone: data.phone,
-      role: 'rider',
-      vehicleType: data.vehicleType,
-      vehiclePlate: data.vehiclePlate,
-      status: 'pending',
-      availability: 'offline',
-      totalDeliveries: 0,
-      rating: 0,
-      earnings: 0,
-      createdAt: Date.now(),
-      verified: false,
-      nationalIdUrl: data.nationalIdUrl,
-      photoUrl: data.photoUrl,
-    };
-    set(s => ({
-      allUsers: [...s.allUsers, newRider],
-      otpPending: { contact, otp, role: 'rider', method },
-    }));
-    console.log(`[OTP] ${method}: ${otp} for ${contact}`);
-    return otp;
+  signupGoogleRider: async (data) => {
+    const generation = ++authGeneration;
+    const sessionRevision = authSessionRevision;
+    set({ user: null });
+    const created = await usersApi.registerGoogleRider(data);
+    if (generation !== authGeneration || sessionRevision !== authSessionRevision) throw new Error('Your session changed. Please sign in to your new account.');
+    const profile = await readDeliveryProfile('rider', generation, sessionRevision, created.id);
+    if (!profile) throw new Error('Your account profile could not be confirmed. Please sign in again.');
+    saveDeliveryProfile(profile, generation, sessionRevision);
+    useThemeStore.getState().setTheme('light');
+  },
+
+  clearAppSession: () => {
+    authGeneration++;
+    set({ user: null });
   },
 
   logout: () => {
-    // Also end the Google session, so the next visit does not sign straight back in.
+    get().clearAppSession();
+    // End the verified Auth session too, so the next visit must sign in again.
     void supabase.auth.signOut();
-    set({ user: null, otpPending: null });
   },
 
   updateProfile: (data) => set(s => {
     if (!s.user) return s;
-    const updated = { ...s.user, ...data };
-    void usersApi.upsert(updated);
+    // Profile editing must not change identity, role, verification or rider
+    // approval. The server draft must enforce this independently of the UI.
+    const editable: Partial<User> = {};
+    const patch: Record<string, unknown> = {};
+    if ('name' in data) { editable.name = data.name; patch.name = data.name; }
+    if ('email' in data) { editable.email = data.email; patch.email = data.email || null; }
+    if ('phone' in data) { editable.phone = data.phone; patch.phone = data.phone || null; }
+    if ('avatar' in data) editable.avatar = data.avatar;
+    const updated = { ...s.user, ...editable };
+    if (Object.keys(patch).length) void usersApi.update(updated.id, patch);
     return {
       user: updated,
       allUsers: s.allUsers.map(u => u.id === updated.id ? updated : u),
     };
   }),
 
-  updateRiderVerification: async (data) => {
+  updateRiderVerification: async (files) => {
     const current = get().user;
-    if (!current || current.role !== 'rider') return;
-    const patch = { ...data, status: 'pending' as const };
-    const updated = { ...current, ...patch } as RiderProfile;
-    set(s => ({ user: updated, allUsers: s.allUsers.map(u => u.id === updated.id ? updated : u) }));
-    await usersApi.update(updated.id, {
-      national_id_url: updated.nationalIdUrl || null,
-      photo_url: updated.photoUrl || null,
-      selfie_url: (updated as RiderProfile & { selfieUrl?: string }).selfieUrl || null,
-      status: 'pending',
-    });
+    const generation = authGeneration;
+    if (!current || current.role !== 'rider') throw new Error('Rider sign-in is required.');
+    // Only the validated server submission may reset status to pending/offline;
+    // never cache a document path or report success from an optimistic write.
+    const saved = await usersApi.updateRiderVerification(current.id, files);
+    if (authGeneration !== generation || get().user?.id !== current.id) {
+      throw new Error('Your submission was saved, but your session changed. Sign in and refresh your rider status.');
+    }
+    set(s => ({ user: saved, allUsers: [...s.allUsers.filter(u => u.id !== saved.id), saved] }));
   },
 
   addContact: (type, value) => set(s => {
     if (!s.user) return s;
     const updated = { ...s.user, [type]: value };
-    void usersApi.upsert(updated);
+    void usersApi.update(updated.id, { [type]: value });
     return {
       user: updated,
       allUsers: s.allUsers.map(u => u.id === updated.id ? updated : u),
     };
   }),
 
-  approveRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'approved' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'approved' as RiderStatus } : u),
-    }));
-  },
-
-  rejectRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'rejected' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'rejected' as RiderStatus } : u),
-    }));
-  },
-
-  suspendRider: (riderId) => {
-    void usersApi.update(riderId, { status: 'suspended' });
-    set(s => ({
-      allUsers: s.allUsers.map(u => u.id === riderId && u.role === 'rider' ? { ...u, status: 'suspended' as RiderStatus } : u),
-    }));
-  },
+  approveRider: (riderId, reviewed) => saveRiderReview(riderId, 'approved', reviewed),
+  rejectRider: (riderId, reviewed) => saveRiderReview(riderId, 'rejected', reviewed),
+  suspendRider: (riderId, reviewed) => saveRiderReview(riderId, 'suspended', reviewed),
 
   // ── Remote sync handlers (invoked by syncService) ──────────────────
   applyRemoteRiderPresence: (remoteRider) => {
@@ -384,18 +460,36 @@ export const useAuthStore = create<AuthStore>()(persist((set, get) => ({
     void usersApi.update(s.user.id, { location: { lat, lng } });
   },
 
-  setRiderAvailability: (status) => {
-    const s = get();
-    if (!s.user || s.user.role !== 'rider') return;
-    void usersApi.update(s.user.id, { availability: status });
-    set(s2 => {
-      if (!s2.user || s2.user.role !== 'rider') return s2;
-      const updated = { ...s2.user, availability: status } as RiderProfile;
-      return {
-        user: updated,
-        allUsers: s2.allUsers.map(u => u.id === updated.id ? updated : u),
-      };
-    });
+  setRiderAvailability: async (status) => {
+    const current = get().user;
+    if (!current || current.role !== 'rider') return false;
+
+    // Going offline is always allowed locally, even during an outage.
+    if (status === 'offline') {
+      set(s => {
+        if (s.user?.id !== current.id || s.user.role !== 'rider') return s;
+        const updated = { ...s.user, availability: 'offline' as const } as RiderProfile;
+        return { user: updated, allUsers: s.allUsers.map(u => u.id === updated.id ? updated : u) };
+      });
+    }
+    try {
+      if (status !== 'offline') {
+        const fresh = await get().refreshCurrentUser();
+        if (!fresh || fresh.id !== current.id || !isApprovedRider(fresh) || get().user?.id !== current.id) return false;
+      }
+      const saved = await usersApi.setRiderAvailability(current.id, status);
+      if (!saved || (status !== 'offline' && !isApprovedRider(saved))) {
+        if (get().user?.id === current.id) await get().refreshCurrentUser();
+        return false;
+      }
+      set(s => s.user?.id === current.id && s.user.role === 'rider'
+        ? { user: saved, allUsers: [...s.allUsers.filter(u => u.id !== saved.id), saved] }
+        : s);
+      return get().user?.id === current.id;
+    } catch (err) {
+      console.warn('[authStore] Could not save rider availability:', err);
+      return false;
+    }
   },
 
   // Records a completed delivery against a rider BY ID rather than the
