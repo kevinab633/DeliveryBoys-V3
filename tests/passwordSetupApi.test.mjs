@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createPasswordSetupHandler } from '../api/password-setup.js';
 
 const userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -62,7 +63,7 @@ test('held, absent, eligible and failed lookups return the same public response 
     assert.equal(res.headers['Cache-Control'], 'no-store');
     assert.equal(res.headers['Referrer-Policy'], 'no-referrer');
     assert.ok(!JSON.stringify(res.body).includes('server-only-key'));
-    assert.deepEqual(h.calls.filter(c => c[0] === 'rpc').map(c => c[1]), ['password_setup_action']);
+    assert.deepEqual(h.calls.filter(c => c[0] === 'rpc').map(c => c[1]), ['prepare_password_recovery']);
     assert.equal(h.calls.filter(c => c[0] === 'fetch').length, action === 'recovery' ? 1 : 0);
   }
   const h = harness(); h.state.lookupError = true;
@@ -78,7 +79,7 @@ test('held, absent, eligible and failed lookups return the same public response 
 test('only an already-linked profile gets a same-origin PKCE recovery email', async () => {
   const h = harness();
   assert.deepEqual((await h.send(request('rider@example.test'))).body, generic);
-  assert.deepEqual(h.calls[0], ['rpc', 'password_setup_action', { p_role: 'rider', p_email: 'rider@example.test' }]);
+  assert.deepEqual(h.calls[0], ['rpc', 'prepare_password_recovery', { p_role: 'rider', p_email: 'rider@example.test' }]);
   const fetchCall = h.calls.find(c => c[0] === 'fetch');
   const url = new URL(fetchCall[1]);
   assert.equal(url.pathname, '/auth/v1/recover');
@@ -120,6 +121,23 @@ test('invalid, non-recovery, mixed-method and old claim-ticket exchanges never r
     assert.equal(res.body.access_token, undefined);
     if (mode === 'verifier' || mode === 'ticket') assert.equal(h.calls.length, 0);
   }
+});
+
+test('callback security headers cover the trailing-slash route and the SPA rewrite excludes the API', async () => {
+  const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  const headerRule = config.headers.find(rule => rule.headers.some(header => header.key === 'Referrer-Policy'));
+  assert.ok(headerRule);
+  const headerPattern = new RegExp(`^${headerRule.source}$`);
+  assert.equal(headerPattern.test('/auth/set-password'), true);
+  assert.equal(headerPattern.test('/auth/set-password/'), true);
+  assert.equal(headerPattern.test('/auth/set-password-other'), false);
+  assert.deepEqual(Object.fromEntries(headerRule.headers.map(({ key, value }) => [key, value])),
+    { 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' });
+  const rewrite = config.rewrites.find(rule => rule.destination === '/index.html');
+  assert.ok(rewrite);
+  const rewritePattern = new RegExp(`^${rewrite.source}$`);
+  for (const path of ['/api', '/api/', '/api/password-setup']) assert.equal(rewritePattern.test(path), false, path);
+  for (const path of ['/auth/set-password', '/auth/set-password/', '/book']) assert.equal(rewritePattern.test(path), true, path);
 });
 
 test('the endpoint requires an exact HTTPS origin and accepts POST only', async () => {

@@ -175,9 +175,12 @@ Auth accounts/passwords and established bindings are not undone.
 The strengthened `is_manager`, `my_user_id`, `link_auth_user` and
 `save_signup_name`, their session helpers, the private hold inventory and the
 public-profile/private-binding hold triggers remain as a **profile quarantine**.
-They prevent automatic binding of the held profiles after rollback; they do not
-prevent Supabase Auth account creation or automatic provider linking. This is
-not a complete application rollback. The restored step-2 function accepts a
+The private recovery continuity pins are retained as data for any later
+reviewed reapplication; the setup and pin-preparation RPCs are removed.
+The hold inventory and guards prevent automatic binding of held profiles after
+rollback; they do not prevent Supabase Auth account creation or automatic
+provider linking. This is not a complete application rollback. The restored
+step-2 function accepts a
 confirmed-email session without checking its method, so it must not be used as
 proof that recovery sessions are isolated. Plan identity recovery and a
 matching client rollout separately.
@@ -238,6 +241,7 @@ drop function if exists public.resolve_delivery_identity(text);
 drop function if exists public.password_registration_identity();
 drop function if exists public.password_setup_identity(text);
 drop function if exists public.signup_confirmation_identity();
+drop function if exists public.prepare_password_recovery(text,text);
 drop function if exists public.password_setup_action(text,text);
 drop function if exists public.complete_google_rider_onboarding(text,text,text,text,text,text);
 drop function if exists public.complete_google_customer_onboarding(text,text);

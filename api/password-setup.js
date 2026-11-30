@@ -74,7 +74,7 @@ export function createPasswordSetupHandler({ client, authUrl, authKey, allowedOr
       if (body.action !== 'request' || !['customer', 'rider'].includes(role) || email.length > 320 ||
           !emailPattern.test(email) || email === 'support.deliveryboysgh@gmail.com' ||
           !challengePattern.test(challenge || '') || !uuidPattern.test(flow || '')) return res.status(200).json(genericResponse);
-      const { data: action, error } = await client.rpc('password_setup_action', { p_role: role, p_email: email });
+      const { data: action, error } = await client.rpc('prepare_password_recovery', { p_role: role, p_email: email });
       if (error || action !== 'recovery') return res.status(200).json(genericResponse);
       const redirect = new URL('/auth/set-password', origin);
       redirect.searchParams.set('role', role);

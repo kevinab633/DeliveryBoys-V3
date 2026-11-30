@@ -1,7 +1,7 @@
 {
   "headers": [
     {
-      "source": "/auth/set-password",
+      "source": "/auth/set-password(/?)",
       "headers": [
         { "key": "Referrer-Policy", "value": "no-referrer" },
         { "key": "Cache-Control", "value": "no-store" }

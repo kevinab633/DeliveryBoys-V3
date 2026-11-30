@@ -13,7 +13,7 @@ globalThis.localStorage = { getItem: k => local.get(k) ?? null, setItem: (k, v) 
 const location = { origin: 'https://example.test', pathname: '/', search: '', hash: '' };
 function setLocation(path) { const url = new URL(path, location.origin); Object.assign(location, { pathname: url.pathname, search: url.search, hash: url.hash }); }
 globalThis.window = { location, history: { state: null, replaceState(_state, _title, path) { setLocation(path); } } };
-let session, recoverySession, recoveryProfileId, calls, setupAction;
+let session, recoverySession, recoveryProfileId, failRecoveryUpdate, calls, setupAction;
 globalThis.fetch = async (url, options) => {
   const body = JSON.parse(options.body);
   calls.push(['fetch', url, body]);
@@ -40,7 +40,7 @@ const recoveryClient = {
   auth: {
     async setSession(tokens) { calls.push(['setSession', tokens]); recoverySession = user('recovery'); return { error: null }; },
     async getUser() { calls.push(['recoveryGetUser']); return { data: { user: recoverySession }, error: null }; },
-    async updateUser(args) { calls.push(['updateUser', args]); calls.push(['updateTarget', recoverySession?.id]); return { data: { user: recoverySession }, error: null }; },
+    async updateUser(args) { calls.push(['updateUser', args]); calls.push(['updateTarget', recoverySession?.id]); return { data: { user: recoverySession }, error: failRecoveryUpdate ? new Error('temporary failure') : null }; },
     async signOut() { calls.push(['recoverySignOut']); recoverySession = null; return { error: null }; },
   },
   async rpc(name, params) {
@@ -94,7 +94,7 @@ const module = { exports: {} };
 new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
 const { App } = module.exports;
 
-beforeEach(() => { storage.clear(); local.clear(); calls = []; session = null; recoverySession = null; recoveryProfileId = 'profile-1'; setupAction = 'recovery'; state.user = null; setLocation('/'); });
+beforeEach(() => { storage.clear(); local.clear(); calls = []; session = null; recoverySession = null; recoveryProfileId = 'profile-1'; failRecoveryUpdate = false; setupAction = 'recovery'; state.user = null; setLocation('/'); });
 async function mount(path) { setLocation(path); let r; await act(async () => { r = TestRenderer.create(React.createElement(React.StrictMode, null, React.createElement(App, { path }))); }); return r; }
 async function dispose(r) { await act(async () => r.unmount()); }
 const text = r => JSON.stringify(r.toJSON());
@@ -179,7 +179,7 @@ test('linked recovery sends a generic request, verifies the link, and never bind
     await submit(r);
     request = calls.find(c => c[0] === 'fetch')[2];
     assert.equal(request.email, 'rider@example.test'); assert.equal(request.password, undefined); assert.equal(request.phone, undefined);
-    assert.ok(!calls.some(c => c[0] === 'rpc' && c[1] === 'password_setup_action'));
+    assert.ok(!calls.some(c => c[0] === 'rpc' && ['password_setup_action', 'prepare_password_recovery'].includes(c[1])));
     assert.match(text(r), /check your inbox/);
   } finally { await dispose(r); }
   const callback = `/auth/set-password?role=rider&flow=${request.flow}&code=auth-code`;
@@ -237,6 +237,41 @@ test('a held profile cannot use a recovery session to show a password form or bi
   } finally { await dispose(r); }
 });
 
+
+test('a failed password update offers another link and the same login can retry', async () => {
+  async function requestLink() {
+    const r = await mount('/auth/password?role=rider');
+    try {
+      await change(r.root.findByProps({ 'aria-label': 'Email address' }), 'rider@example.test');
+      await submit(r);
+      return calls.filter(c => c[0] === 'fetch' && c[2].action === 'request').at(-1)[2];
+    } finally { await dispose(r); }
+  }
+  const first = await requestLink();
+  let r = await mount(`/auth/set-password?role=rider&flow=${first.flow}&code=first-code`);
+  try {
+    await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
+    await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
+    failRecoveryUpdate = true;
+    await submit(r);
+    assert.match(text(r), /Could not set your password/);
+    assert.match(text(r), /Request another link/);
+    assert.ok(r.root.findAllByType('a').some(a => a.props.href === '/auth/password?role=rider'));
+    assert.equal(recoverySession, null);
+  } finally { await dispose(r); }
+  const retry = await requestLink();
+  assert.notEqual(retry.flow, first.flow);
+  failRecoveryUpdate = false;
+  r = await mount(`/auth/set-password?role=rider&flow=${retry.flow}&code=second-code`);
+  try {
+    await change(r.root.findByProps({ 'aria-label': 'New password' }), 'new-password');
+    await change(r.root.findByProps({ 'aria-label': 'Confirm password' }), 'new-password');
+    await submit(r);
+    assert.match(text(r), /Your password is saved/);
+    assert.deepEqual(calls.filter(c => c[0] === 'updateTarget'), [['updateTarget', 'auth-1'], ['updateTarget', 'auth-1']]);
+    assert.equal(calls.some(c => c[0] === 'rpc' && ['claim_legacy_profile','link_auth_user'].includes(c[1])), false);
+  } finally { await dispose(r); }
+});
 
 test('a changed profile binding after the recovery link was checked is rejected before updating the password', async () => {
   let r = await mount('/auth/password?role=rider');

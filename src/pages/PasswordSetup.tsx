@@ -117,7 +117,7 @@ export function SetPasswordPage() {
         {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
         <button disabled={busy} className={button}>{busy ? 'Saving…' : 'Save password'}</button>
       </form> : <p role={error ? 'alert' : 'status'} className={error ? 'text-sm text-red-500' : 'text-sm'}>{error || 'Checking your email link…'}</p>}
-    {!saved && !identity && !busy && <Link className="mt-4 block text-sm font-semibold text-brand" to={`/auth/password?role=${role}`}>Request another link</Link>}
+    {!saved && !busy && (!identity || error) && <Link className="mt-4 block text-sm font-semibold text-brand" to={`/auth/password?role=${role}`}>Request another link</Link>}
     <Link className="mt-4 block text-sm font-semibold text-brand" to={`/auth/login?role=${role}`}>Go to sign in</Link>
   </Panel>;
 }
